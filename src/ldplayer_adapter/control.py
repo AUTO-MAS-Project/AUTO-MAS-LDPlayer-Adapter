@@ -23,12 +23,14 @@ from auto_mas_core.devices import (
     InstanceSettings,
 )
 from auto_mas_core.utils import file_lock, get_logger
+from PIL import Image
 
 from .applaunch import build_adb_runner
 from .backend import LDPlayer14Manager
 from .config import LDPlayerDevice, LDPlayerGame
 from .discovery import search_installations
 from .installation import InstallationConfig, InstallationInfo
+from .preview import capture_frame
 
 logger = get_logger("LDPlayer 模拟器适配")
 
@@ -359,6 +361,33 @@ class Control(EmulatorControl[LDPlayerGame, LDPlayerDevice]):
         )
         if code != 0 or "Success" not in output:
             raise RuntimeError(f"安装应用失败：{output}")
+
+    async def overview_statuses(self) -> dict[str, DeviceStatus]:
+        backend = await self.backend()
+        devices = await backend.get_device_info(None)
+        return {
+            idx: await backend.getStatus(idx, device) for idx, device in devices.items()
+        }
+
+    def supports_preview(self, uid: UUID) -> bool:
+        root = Path(self.resolve_device(uid).manager_path).parent
+        return (root / "ldopengl64.dll").is_file()
+
+    async def preview_frame(self, uid: UUID) -> Image.Image:
+        backend = await self.backend()
+        index = self.device(uid).info.index
+        instance = (await backend.get_device_info(index)).get(index)
+        if instance is None or instance.in_android != 1:
+            raise RuntimeError("LDPlayer instance offline")
+        root = Path(self.resolve_device(uid).manager_path).parent
+        return await asyncio.to_thread(
+            capture_frame,
+            root,
+            index=instance.idx,
+            pid=instance.pid,
+            width=instance.width,
+            height=instance.height,
+        )
 
     async def device_info(self, uid: UUID) -> DeviceInfo:
         backend = await self.backend()
