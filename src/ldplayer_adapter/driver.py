@@ -410,8 +410,10 @@ class LDManager(DeviceBase):
                     height=int(parts[8]),
                     density=int(parts[9]),
                 )
-            except Exception as e:
-                logger.warning(f"解析失败: {line}, 错误: {e}")
+            except (ValueError, TypeError) as error:
+                raise ValueError(
+                    "雷电实例列表解析失败，不能将不完整列表用于设备同步"
+                ) from error
 
         if idx is not None and len(emulators) == 0:
             raise RuntimeError("未找到对应模拟器信息")
