@@ -1,11 +1,12 @@
 """本轮分辨率在打开已运行实例时保留，退订后还原用户设置。"""
 
 import json
+from uuid import uuid4
 
 import pytest
-from auto_mas_core import DeviceStatus, EmulatorExpect
+from auto_mas_core import Config, ConfigCollection, DeviceStatus, EmulatorExpect
 from auto_mas_core.devices import DeviceInfo
-
+from auto_mas_core.host.core import GameManager
 from ldplayer_adapter.backend import LDPlayer14Manager
 from ldplayer_adapter.config import LDPlayerDevice, LDPlayerGame
 from ldplayer_adapter.control import Control
@@ -32,15 +33,21 @@ async def test_open_keeps_task_resolution_until_release(tmp_path, monkeypatch):
 
     monkeypatch.setattr(LDPlayer14Manager, "getStatus", online)
     monkeypatch.setattr(LDPlayer14Manager, "getInfo", list_devices)
-    game = LDPlayerGame.build(info={"path": str(executable), "config_guard": True})
-    await game.activate()
+    games = ConfigCollection.build([LDPlayerGame])
+    monkeypatch.setattr(Config, "GameConfig", games)
+    await games.activate()
+    game_uid = games.add(
+        LDPlayerGame, payload={"info": {"path": str(executable), "config_guard": True}}
+    )
+    await games.commit()
+    game = games[game_uid]
     device = game.devices.add(LDPlayerDevice, payload={"info": {"index": "0"}})
     await game.devices.commit()
     game.info.baselines = {str(device): original[resolution_key]}
     await game.commit()
 
-    control = Control(config=game)
-    ticket = await game.lock_s(cascade=False)
+    GameManager.create_control(config=game, control_class=Control)
+    control, ticket = await GameManager.subscribe(game.uid, subscriber_id=uuid4())
     try:
         handle = await control.subscribe_device(
             ticket, device, "test run", EmulatorExpect(1280, 720)
@@ -54,6 +61,6 @@ async def test_open_keeps_task_resolution_until_release(tmp_path, monkeypatch):
         finally:
             await handle.release()
     finally:
-        await game.unlock(ticket)
+        await GameManager.unsubscribe(ticket)
 
     assert json.loads(path.read_text(encoding="utf-8")) == original
