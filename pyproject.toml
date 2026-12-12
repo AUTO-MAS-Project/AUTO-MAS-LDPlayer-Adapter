@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "auto-mas-ldplayer-adapter"
-version = "0.2.1.dev1"
+version = "1.0.0b1"
 description = "LDPlayer emulator adapter"
 readme = { file = "README.md", content-type = "text/markdown" }
 requires-python = ">=3.12,<3.13"
@@ -12,9 +12,10 @@ license = "AGPL-3.0-or-later"
 license-files = ["LICENSE", "licenses/icon-notices.txt"]
 authors = [{ name = "AUTO-MAS Team" }]
 keywords = ["auto-mas-plugin", "auto-mas-id:ldplayer_adapter"]
-dependencies = ["auto-mas-core==5.10.0b2.dev1", "pillow"]
+dependencies = ["auto-mas-core==5.10.0b2.dev2", "pillow"]
 
 [project.urls]
+Changelog = "https://github.com/AUTO-MAS-Project/AUTO-MAS-LDPlayer-Adapter/blob/master/CHANGELOG.md"
 Homepage = "https://github.com/AUTO-MAS-Project/AUTO-MAS-LDPlayer-Adapter"
 Repository = "https://github.com/AUTO-MAS-Project/AUTO-MAS-LDPlayer-Adapter"
 Documentation = "https://github.com/AUTO-MAS-Project/AUTO-MAS-LDPlayer-Adapter/blob/master/README.md"

@@ -65,6 +65,7 @@ from .master_mode import (
     is_master_mode_enabled,
     ldplayer_clean_mode_args,
 )
+from .process import restore_audio_before_close
 from .settings import (
     InstanceSettings,
     apply_changes,
@@ -154,10 +155,28 @@ class LDPlayer14Manager(AppLaunchMixin, LDManager):
     #: 「谁占着这个端口」本来就是整机的事实，几个管理器实例共用一份反而更对。
     _ownership_cache: dict[str, tuple[bool, float]] = {}
 
-    #: 主窗口句柄 -> 隐藏期间巡检其名下弹窗的任务 / 巡检藏起来的弹窗。
-    #: 同上放类属性：隐藏由一次请求发起，巡检要跨过之后的请求一直跑到主窗口重新显示。
-    _popup_guards: dict[int, asyncio.Task] = {}
-    _hidden_popups: dict[int, set[int]] = {}
+    def __init__(
+        self, config: EmulatorConfig, *, runtime_policy: EmulatorRuntimePolicy
+    ) -> None:
+        super().__init__(config, runtime_policy=runtime_policy)
+        # 控制器缓存本安装的管理器；巡检跨请求保留，停用时由所属控制器收尾。
+        self._popup_guards: dict[int, asyncio.Task] = {}
+        self._hidden_popups: dict[int, set[int]] = {}
+
+    async def stop_observers(self) -> None:
+        """停用本安装时等待音频与弹窗巡检退出，不关闭用户的实例。"""
+        tasks = list(self._popup_guards.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self._popup_guards.clear()
+        for index in tuple(self._audio_mute_states):
+            await restore_audio_before_close(self._audio_mute_states, index)
+        for owner in tuple(self._hidden_popups):
+            try:
+                self._restore_owned_popups(owner)
+            except Exception as error:  # 窗口可能已被用户关闭；继续清理其余窗口。
+                logger.warning(f"还原雷电弹窗失败: {error}")
 
     async def open(self, idx: str, package_name: str = "") -> DeviceInfo:
         """静默模式下冷启动的实例，启动途中窗口一出现就隐藏，直到启动流程走完。
@@ -230,7 +249,7 @@ class LDPlayer14Manager(AppLaunchMixin, LDManager):
                 f"标题={platform_window.get_window_text(hwnd)!r}"
             )
 
-    def _restore_owned_popups(self, idx: str, owner: int) -> None:
+    def _restore_owned_popups(self, owner: int) -> None:
         """把巡检藏起来、至今还在 ``owner`` 名下的弹窗重新显示出来。
 
         不还原的话，被藏的若是模态对话框，主窗口显示出来后一直是禁用的，看着像卡死。
@@ -242,7 +261,7 @@ class LDPlayer14Manager(AppLaunchMixin, LDManager):
             except platform_window.WindowError:  # 已销毁
                 continue
             platform_window.set_window_visible_async(hwnd, visible=True)
-            logger.info(f"已还原雷电实例 {idx} 主窗口名下的弹窗 hwnd={hwnd}")
+            logger.info(f"已还原雷电主窗口 {owner} 名下的弹窗 hwnd={hwnd}")
 
     async def _guard_owned_popups_if_hidden(self, idx: str) -> None:
         """主窗口此刻是藏着的就起弹窗巡检；读不到句柄就算了，不影响 ``open``。"""
@@ -287,7 +306,7 @@ class LDPlayer14Manager(AppLaunchMixin, LDManager):
                 await asyncio.sleep(_OWNED_POPUP_INTERVAL)
             if platform_window.is_window(owner):
                 try:
-                    self._restore_owned_popups(idx, owner)
+                    self._restore_owned_popups(owner)
                 except Exception as e:  # noqa: BLE001 - 还原不了也只影响弹窗
                     logger.warning(f"还原雷电实例 {idx} 主窗口名下的弹窗失败: {e}")
         finally:
@@ -1030,7 +1049,7 @@ class LDPlayer14Manager(AppLaunchMixin, LDManager):
                 task = self._popup_guards.pop(owner, None)
                 if task is not None:
                     task.cancel()
-                self._restore_owned_popups(idx, owner)
+                self._restore_owned_popups(owner)
             else:
                 self._guard_owned_popups(idx, owner)
                 self._hide_owned_popups(idx, owner)
