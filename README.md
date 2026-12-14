@@ -1,16 +1,19 @@
 <!-- auto-mas:i18n
 {
   "display_name_i18n": {
+    "zh_TW": "雷電模擬器適配",
     "zh_CN": "雷电模拟器适配",
     "en": "LDPlayer Emulator Adapter",
     "ja": "LDPlayer エミュレーター"
   },
   "description_i18n": {
+    "zh_TW": "雷電模擬器適配",
     "zh_CN": "雷电模拟器适配",
     "en": "LDPlayer emulator lifecycle and settings",
     "ja": "LDPlayer エミュレーター管理"
   },
   "tags_i18n": {
+    "zh_TW": ["模擬器"],
     "zh_CN": [
       "模拟器"
     ],
