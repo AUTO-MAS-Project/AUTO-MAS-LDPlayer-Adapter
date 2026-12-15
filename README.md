@@ -1,16 +1,25 @@
 <!-- auto-mas:i18n
 {
   "display_name_i18n": {
+    "de_DE": "LDPlayer-Emulatoradapter",
+    "sv_SE": "LDPlayer-emulatoradapter",
+    "zh_TW": "雷電模擬器適配",
     "zh_CN": "雷电模拟器适配",
     "en": "LDPlayer Emulator Adapter",
     "ja": "LDPlayer エミュレーター"
   },
   "description_i18n": {
+    "de_DE": "LDPlayer-Emulatoren starten und beenden und ihre Einstellungen verwalten.",
+    "sv_SE": "Starta och avsluta LDPlayer-emulatorer och hantera deras inställningar.",
+    "zh_TW": "雷電模擬器適配",
     "zh_CN": "雷电模拟器适配",
     "en": "LDPlayer emulator lifecycle and settings",
     "ja": "LDPlayer エミュレーター管理"
   },
   "tags_i18n": {
+    "de_DE": ["Emulator"],
+    "sv_SE": ["Emulator"],
+    "zh_TW": ["模擬器"],
     "zh_CN": [
       "模拟器"
     ],
