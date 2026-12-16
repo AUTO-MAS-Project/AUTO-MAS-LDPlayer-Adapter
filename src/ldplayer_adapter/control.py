@@ -6,12 +6,11 @@ import asyncio
 import hashlib
 import os
 import tempfile
-from dataclasses import asdict
 from pathlib import Path
 from typing import BinaryIO
 from uuid import NAMESPACE_URL, UUID, uuid5
 
-from auto_mas_core import Config, LockTicket, config_manager
+from auto_mas_core import BackgroundTaskGroup, Config, LockTicket, config_manager
 from auto_mas_core.adapters.game import (
     TRIGGER_TICKET,
     DeviceStatus,
@@ -21,18 +20,17 @@ from auto_mas_core.devices import (
     DeviceInfo,
     DeviceRef,
     EmulatorExpect,
-    EmulatorRuntimePolicy,
     InstanceSettings,
     ManagedEmulatorControl,
 )
 from auto_mas_core.utils import file_lock, get_logger
 from PIL import Image
 
-from .applaunch import build_adb_runner
-from .backend import LDPlayer14Manager
+from .applaunch import build_adb_runner, launch_app
 from .config import GAME_TYPE_KEY, LDPlayerDevice, LDPlayerGame
 from .discovery import search_installations
-from .installation import InstallationConfig, InstallationInfo
+from .driver import STORE_PACKAGE, LDPlayerDriver
+from .master_mode import apply_host_mode
 from .preview import capture_frame
 
 logger = get_logger("LDPlayer 模拟器适配")
@@ -43,7 +41,8 @@ class Control(ManagedEmulatorControl[LDPlayerGame, LDPlayerDevice]):
 
     def __init__(self, config: LDPlayerGame | None = None) -> None:
         super().__init__(config=config)
-        self._backend: LDPlayer14Manager | None = None
+        self._driver: LDPlayerDriver | None = None
+        self.background_tasks: BackgroundTaskGroup | None = None
         self._operation = asyncio.Lock()
         self._resources: dict[UUID, BinaryIO] = {}
 
@@ -51,45 +50,19 @@ class Control(ManagedEmulatorControl[LDPlayerGame, LDPlayerDevice]):
     def busy(self) -> bool:
         return self._operation.locked()
 
-    async def build_backend(self, policy: EmulatorRuntimePolicy) -> LDPlayer14Manager:
-        info = self.config.info
-        if info.path is None:
-            raise ValueError("尚未配置雷电控制台")
-        return LDPlayer14Manager(
-            InstallationConfig(
-                InstallationInfo(
-                    Path=info.path,
-                    Type="ldplayer",
-                    MaxWaitTime=info.max_wait_time,
-                    ForceKillOnClose=info.force_kill_on_close,
-                )
-            ),
-            runtime_policy=policy,
-        )
-
-    async def backend(self) -> LDPlayer14Manager:
-        if self._backend is None:
-            self._backend = await self.build_backend(
-                EmulatorRuntimePolicy(
-                    silence_enabled=lambda: Config.setting.Function.IfSilence,
-                    block_ads_enabled=lambda: Config.setting.Function.IfBlockAd,
-                    resource_path=Config.resource_path,
-                )
-            )
-        return self._backend
-
-    def device(self, uid: UUID) -> LDPlayerDevice:
-        device = self.config.devices[uid]
-        return device
+    @property
+    def driver(self) -> LDPlayerDriver:
+        if self._driver is None:
+            self._driver = LDPlayerDriver(self.config.info, self.background_tasks)
+        return self._driver
 
     async def _refresh(self) -> None:
-        backend = await self.backend()
-        devices = await backend.getInfo(None)
+        devices = await self.driver.get_info()
+        collection = self.config.devices
         async with config_manager.transaction():
-            collection = self.config.devices
-            for device in list(collection.values()):
-                if device.info.index not in devices:
-                    collection.remove(device.uid)
+            for existing in list(collection.values()):
+                if existing.info.index not in devices:
+                    collection.remove(existing.uid)
             await collection.commit()
             for index, info in devices.items():
                 device = collection.get(index)
@@ -106,18 +79,27 @@ class Control(ManagedEmulatorControl[LDPlayerGame, LDPlayerDevice]):
                         },
                     )
                     await collection.commit()
-                    continue
-                device.info.name = info.title
-                device.info.status = info.status
-                device.info.adb_address = info.adb_address
-                await device.commit()
+                elif (
+                    device.info.name,
+                    device.info.status,
+                    device.info.adb_address,
+                ) != (info.title, info.status, info.adb_address):
+                    device.info.name = info.title
+                    device.info.status = info.status
+                    device.info.adb_address = info.adb_address
+                    await device.commit()
+            current = list(collection.keys())
+            ordered = sorted(current, key=lambda uid: int(collection[uid].info.index))
+            if ordered != current:
+                collection.set_order(ordered)
+                await collection.commit()
 
     async def refresh(self) -> None:
         async with self.operation_scope(self._operation):
             await self._refresh()
 
-    async def _acquire_resource(self, uid: UUID) -> None:
-        device = self.device(uid)
+    def _acquire_resource(self, uid: UUID) -> None:
+        device = self.config.devices[uid]
         path = self.config.info.path
         if path is None:
             raise ValueError("尚未配置模拟器管理程序")
@@ -135,28 +117,10 @@ class Control(ManagedEmulatorControl[LDPlayerGame, LDPlayerDevice]):
             ) from error
         self._resources[uid] = handle
 
-    async def _backup(self, uid):
-        backend = await self.backend()
-        data = await asyncio.to_thread(
-            backend.read_instance_config, self.device(uid).info.index
-        )
-        if not isinstance(data, dict):
-            raise RuntimeError("无法读取雷电原始设置")
-        return data
-
-    async def _restore(self, uid, backup):
-        backend = await self.backend()
-        index = self.config.devices[uid].info.index
-        path = backend._get_instance_config_path(index)
-        if path is None:
-            raise RuntimeError("无法定位雷电配置")
-        async with backend._get_instance_lock(index):
-            await asyncio.to_thread(backend._replace_instance_config, path, backup)
-
     async def _retry_restore(self, uid: UUID) -> None:
         device = self.config.devices[uid]
         if device.session.backup:
-            await self._restore(uid, device.session.backup)
+            await self.driver.settings.restore(device.info.index, device.session.backup)
             device.session.backup = {}
             await device.commit()
             await config_manager.flush()
@@ -166,20 +130,22 @@ class Control(ManagedEmulatorControl[LDPlayerGame, LDPlayerDevice]):
     ) -> None:
         if expect is not None and not isinstance(expect, EmulatorExpect):
             raise TypeError("模拟器期望须为 EmulatorExpect")
-        await self._acquire_resource(device_uid)
+        self._acquire_resource(device_uid)
         async with self.operation_scope(self._operation):
-            device = self.device(device_uid)
+            device = self.config.devices[device_uid]
             try:
                 await self._retry_restore(device_uid)
-            except Exception as error:
+            except Exception as error:  # noqa: BLE001 - 保留未还原的备份
                 logger.warning(f"上次配置仍未恢复，保留备份并继续本轮任务：{error}")
             await self._ensure(device_uid)
             if expect is not None:
                 if not device.session.backup:
-                    device.session.backup = await self._backup(device_uid)
+                    device.session.backup = await self.driver.settings.backup(
+                        device.info.index
+                    )
                     await device.commit()
                     await config_manager.flush()
-                await self.apply_expect(device_uid, expect)
+                await self.driver.settings.apply_expect(device.info.index, expect)
 
     async def _on_device_unsubscribed(self, device_uid: UUID) -> None:
         if device_uid not in self._resources:
@@ -195,58 +161,48 @@ class Control(ManagedEmulatorControl[LDPlayerGame, LDPlayerDevice]):
                 finally:
                     handle.close()
 
-    async def apply_expect(self, uid: UUID, expect: EmulatorExpect) -> None:
-        changes = {
-            key: value
-            for key, value in asdict(expect).items()
-            if key in {"width", "height", "dpi"} and value is not None
-        }
-        await self._write_settings(uid, changes)
-
     async def _ensure(self, uid: UUID) -> None:
-        backend = await self.backend()
-        device = self.device(uid)
+        """调用方已持有操作锁，直接写入驱动，避免重复获取锁。"""
+        index = self.config.devices[uid].info.index
+        settings = self.driver.settings
         if self.config.info.stable_mode:
-            await backend.apply_stable_mode(device.info.index)
+            await settings.apply_stable_mode(index)
         if self.config.info.config_guard:
-            changes = self.config.info.baselines.get(str(uid), {})
+            changes = self.config.info.baselines.get(str(uid))
             if changes:
-                await self._write_settings(uid, changes)
+                await settings.write(index, changes)
 
     async def apply_stable_mode(self, uid: UUID, *, ticket: LockTicket) -> list[str]:
         self.check_subscription(uid, ticket)
         async with self.operation_scope(self._operation):
-            backend = await self.backend()
-            return await backend.apply_stable_mode(self.device(uid).info.index)
+            return await self.driver.settings.apply_stable_mode(
+                self.config.devices[uid].info.index
+            )
 
     async def open(
         self, device_uid: UUID, package: str | None = None, *, ticket: LockTicket
     ) -> None:
         self.check_subscription(device_uid, ticket)
         async with self.operation_scope(self._operation):
-            # 任务订阅已按守卫基准备份，再写入本轮期望。开机不能覆盖该期望。
             if ticket is TRIGGER_TICKET and self.device_usage(device_uid) is None:
                 await self._ensure(device_uid)
-            backend = await self.backend()
-            await self.open_backend(backend, device_uid, package, ticket=ticket)
+            settings = Config.setting.Function
+            await self.set_block_ad(settings.IfBlockAd)
+            await self.driver.open(
+                self.config.devices[device_uid].info.index,
+                package,
+                silent=ticket is not TRIGGER_TICKET and settings.IfSilence,
+                block_ads=settings.IfBlockAd,
+            )
             await self._refresh()
-
-    async def open_backend(
-        self,
-        backend: LDPlayer14Manager,
-        uid: UUID,
-        package: str | None,
-        *,
-        ticket: LockTicket,
-    ) -> None:
-        await self.set_block_ad(Config.setting.Function.IfBlockAd)
-        await backend.open(self.device(uid).info.index, package or "")
 
     async def close(self, device_uid: UUID, *, ticket: LockTicket) -> None:
         self.check_subscription(device_uid, ticket)
         async with self.operation_scope(self._operation):
-            backend = await self.backend()
-            await backend.close(self.device(device_uid).info.index)
+            await self.driver.close(
+                self.config.devices[device_uid].info.index,
+                block_ads=Config.setting.Function.IfBlockAd,
+            )
             if ticket is TRIGGER_TICKET and self.device_usage(device_uid) is None:
                 await self._ensure(device_uid)
             await self._refresh()
@@ -254,8 +210,9 @@ class Control(ManagedEmulatorControl[LDPlayerGame, LDPlayerDevice]):
     async def _visible(self, uid: UUID, ticket: LockTicket, visible: bool) -> None:
         self.check_subscription(uid, ticket)
         async with self.operation_scope(self._operation):
-            backend = await self.backend()
-            await backend.setVisible(self.device(uid).info.index, visible)
+            index = self.config.devices[uid].info.index
+            if await self.driver.cli.status(index) == DeviceStatus.ONLINE:
+                await self.driver.windows.set_visible(index, visible)
             await self._refresh()
 
     async def show(self, device_uid: UUID, *, ticket: LockTicket) -> None:
@@ -267,57 +224,49 @@ class Control(ManagedEmulatorControl[LDPlayerGame, LDPlayerDevice]):
     async def minimize(self, device_uid: UUID, *, ticket: LockTicket) -> None:
         self.check_subscription(device_uid, ticket)
         async with self.operation_scope(self._operation):
-            await self.window_state(device_uid, minimized=True)
+            await self.driver.windows.resize(
+                self.config.devices[device_uid].info.index, minimized=True
+            )
 
     async def maximize(self, device_uid: UUID, *, ticket: LockTicket) -> None:
         self.check_subscription(device_uid, ticket)
         async with self.operation_scope(self._operation):
-            await self.window_state(device_uid, minimized=False)
+            await self.driver.windows.resize(
+                self.config.devices[device_uid].info.index, minimized=False
+            )
 
-    async def window_state(self, uid, *, minimized):
-        import win32con
-        import win32gui
-
-        backend = await self.backend()
-        hwnd = await backend._resolve_target_hwnd(self.device(uid).info.index)
-        if hwnd is None:
-            raise RuntimeError("雷电主窗口不可用")
-        win32gui.ShowWindow(
-            hwnd, win32con.SW_MINIMIZE if minimized else win32con.SW_MAXIMIZE
+    async def _launch(self, uid: UUID, package: str, *, store: bool = False) -> None:
+        driver = self.driver
+        index = self.config.devices[uid].info.index
+        info = await self.device_info(uid)
+        result = await launch_app(
+            driver.cli, index, driver.adb.path, info.adb_address, package, store=store
         )
-        expected = win32con.SW_SHOWMINIMIZED if minimized else win32con.SW_SHOWMAXIMIZED
-        if win32gui.GetWindowPlacement(hwnd)[1] != expected:
-            raise RuntimeError("模拟器窗口操作失败")
+        if not result.ok:
+            raise RuntimeError(f"应用启动失败：{result.reason}: {result.detail}")
 
     async def launch_app(
         self, device_uid: UUID, package: str, *, ticket: LockTicket
     ) -> None:
         self.check_subscription(device_uid, ticket)
-        backend = await self.backend()
-        result = await backend.launch_app(self.device(device_uid).info.index, package)
-        if not result.ok:
-            raise RuntimeError(f"应用启动失败：{result.reason}: {result.detail}")
+        await self._launch(device_uid, package)
 
     async def open_store(self, device_uid: UUID, *, ticket: LockTicket) -> None:
         self.check_subscription(device_uid, ticket)
-        backend = await self.backend()
-        result = await backend.open_store(self.device(device_uid).info.index)
-        if not result.ok:
-            raise RuntimeError(f"应用商店启动失败：{result.reason}: {result.detail}")
+        await self._launch(device_uid, STORE_PACKAGE, store=True)
 
     async def create_instance(self, name: str | None = None) -> UUID:
         async with self.operation_scope(self._operation):
-            backend = await self.backend()
-            index = str(await backend.create_instance(name))
+            index = await self.driver.cli.create_instance(name)
             await self._refresh()
             return self.config.devices[index].uid
 
     async def delete_instance(self, device_uid: UUID, *, ticket: LockTicket) -> None:
         self.check_subscription(device_uid, ticket)
         async with self.operation_scope(self._operation):
-            device = self.device(device_uid)
-            backend = await self.backend()
-            await backend.delete_instance(device.info.index)
+            index = self.config.devices[device_uid].info.index
+            await self.driver.cli.delete_instance(index)
+            await asyncio.to_thread(self.driver.settings.discard, index)
             self.config.devices.remove(device_uid)
             await self.config.devices.commit()
 
@@ -325,11 +274,10 @@ class Control(ManagedEmulatorControl[LDPlayerGame, LDPlayerDevice]):
         self, device_uid: UUID, path: Path, *, ticket: LockTicket
     ) -> None:
         self.check_subscription(device_uid, ticket)
-        backend = await self.backend()
         info = await self.device_info(device_uid)
         if not info.adb_address:
             raise RuntimeError("模拟器尚未提供 ADB 地址")
-        run = build_adb_runner(backend.get_adb_path(), info.adb_address)
+        run = build_adb_runner(self.driver.adb.path, info.adb_address)
         code, output = await run(
             "install", "-r", str(path), timeout=self.config.info.max_wait_time
         )
@@ -337,41 +285,36 @@ class Control(ManagedEmulatorControl[LDPlayerGame, LDPlayerDevice]):
             raise RuntimeError(f"安装应用失败：{output}")
 
     async def overview_statuses(self) -> dict[str, DeviceStatus]:
-        backend = await self.backend()
-        devices = await backend.get_device_info(None)
         return {
-            idx: await backend.getStatus(idx, device) for idx, device in devices.items()
+            idx: device.status
+            for idx, device in (await self.driver.cli.instances()).items()
         }
 
     def supports_preview(self, uid: UUID) -> bool:
-        root = Path(self.resolve_device(uid).manager_path).parent
-        return (root / "ldopengl64.dll").is_file()
+        return (self.installation_root(uid) / "ldopengl64.dll").is_file()
 
     async def preview_frame(self, uid: UUID) -> Image.Image:
-        backend = await self.backend()
-        index = self.device(uid).info.index
-        instance = (await backend.get_device_info(index)).get(index)
-        if instance is None or instance.in_android != 1:
-            raise RuntimeError("LDPlayer instance offline")
-        root = Path(self.resolve_device(uid).manager_path).parent
+        instance = await self.driver.cli.instance(self.config.devices[uid].info.index)
+        if instance.status != DeviceStatus.ONLINE:
+            raise RuntimeError("雷电实例未在线")
         return await asyncio.to_thread(
             capture_frame,
-            root,
-            index=instance.idx,
+            self.installation_root(uid),
+            index=instance.index,
             pid=instance.pid,
             width=instance.width,
             height=instance.height,
         )
 
     async def device_info(self, uid: UUID) -> DeviceInfo:
-        backend = await self.backend()
-        return (await backend.getInfo(self.device(uid).info.index))[
-            self.device(uid).info.index
-        ]
+        index = self.config.devices[uid].info.index
+        return (await self.driver.get_info(index))[index]
 
     def resolve_device(self, uid: UUID) -> DeviceRef:
         return DeviceRef(
-            GAME_TYPE_KEY, str(self.config.info.path), self.device(uid).info.index
+            GAME_TYPE_KEY,
+            str(self.config.info.path),
+            self.config.devices[uid].info.index,
         )
 
     def installation_root(self, uid: UUID) -> Path:
@@ -381,22 +324,14 @@ class Control(ManagedEmulatorControl[LDPlayerGame, LDPlayerDevice]):
         return path.parent
 
     def get_adb_path(self) -> Path | None:
-        return self._backend.get_adb_path() if self._backend is not None else None
+        path = self.config.info.path
+        if path is None:
+            return None
+        adb = path.parent / "adb.exe"
+        return adb if adb.is_file() else None
 
     async def read_settings(self, uid: UUID) -> InstanceSettings:
-        backend = await self.backend()
-        return await backend.read_instance_settings(self.device(uid).info.index)
-
-    async def _write_settings(
-        self,
-        uid: UUID,
-        changes: dict[str, int],
-        expected: dict[str, int | None] | None = None,
-    ) -> dict[str, int]:
-        backend = await self.backend()
-        return await backend.write_instance_settings(
-            self.device(uid).info.index, changes, expected
-        )
+        return await self.driver.settings.read(self.config.devices[uid].info.index)
 
     async def write_settings(
         self,
@@ -408,7 +343,9 @@ class Control(ManagedEmulatorControl[LDPlayerGame, LDPlayerDevice]):
     ) -> dict[str, int]:
         self.check_subscription(uid, ticket)
         async with self.operation_scope(self._operation):
-            return await self._write_settings(uid, changes, expected)
+            return await self.driver.settings.write(
+                self.config.devices[uid].info.index, changes, expected
+            )
 
     async def save_settings(
         self,
@@ -439,28 +376,23 @@ class Control(ManagedEmulatorControl[LDPlayerGame, LDPlayerDevice]):
         await self.config.commit()
         return baseline
 
-    async def sweep_backups(self) -> None:
+    async def restore_resources(self) -> None:
         for device in list(self.config.devices.values()):
             if device.session.backup:
                 try:
-                    await self._acquire_resource(device.uid)
+                    self._acquire_resource(device.uid)
                 except DeviceSubscribeError:
                     continue
                 try:
                     await self._on_device_unsubscribed(device.uid)
-                except Exception as error:
+                except Exception as error:  # noqa: BLE001 - 其余设备继续恢复
                     logger.warning(f"启动恢复失败，留待下次尝试：{error}")
 
-    async def restore_resources(self) -> None:
-        await self.sweep_backups()
+    async def close_resources(self) -> None:
+        if self._driver is not None:
+            await self._driver.stop_observers()
 
-    async def close_resources(self):
-        if self._backend is not None:
-            await self._backend.stop_observers()
-
-    async def set_block_ad(self, enabled):
-        from .master_mode import apply_host_mode
-
+    async def set_block_ad(self, enabled: bool) -> None:
         if self.config.info.path is not None:
             await asyncio.to_thread(apply_host_mode, self.config.info.path, enabled)
 

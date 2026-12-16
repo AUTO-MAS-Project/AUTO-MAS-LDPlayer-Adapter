@@ -1,7 +1,12 @@
 """雷电模拟器适配配置。"""
 
-from auto_mas_core import DualKeyCollection, collection
+from pathlib import Path
+
+from auto_mas_core import DualKeyCollection, UiVisibility, collection, ui_visibility
 from auto_mas_core.devices import ManagedEmulatorDevice, ManagedEmulatorEntry
+from pydantic import Field, field_validator
+
+from .discovery import resolve_installation
 
 
 class LDPlayerDevice(ManagedEmulatorDevice):
@@ -9,7 +14,25 @@ class LDPlayerDevice(ManagedEmulatorDevice):
 
 
 class LDPlayerGame(ManagedEmulatorEntry):
-    devices: DualKeyCollection[LDPlayerDevice] = collection(  # pyright: ignore[reportIncompatibleVariableOverride]
+    class Info(ManagedEmulatorEntry.Info):
+        @field_validator("path", mode="before")
+        @classmethod
+        def _console_path(cls, value: object) -> object:
+            if isinstance(value, (str, Path)):
+                return resolve_installation(str(value)) or value
+            return value
+
+    info: Info = Field(default_factory=Info)  # pyright: ignore[reportIncompatibleVariableOverride]
+
+    @ui_visibility("info.force_kill_before_launch")
+    def _vis_force_before_launch(self) -> UiVisibility:
+        return UiVisibility.HIDE
+
+    @ui_visibility("info.force_kill_on_close")
+    def _vis_force_on_close(self) -> UiVisibility:
+        return UiVisibility.HIDE
+
+    devices: DualKeyCollection[LDPlayerDevice] = collection(  # type: ignore[assignment]  # pyright: ignore[reportIncompatibleVariableOverride]
         LDPlayerDevice, collection_type=DualKeyCollection
     )
 
@@ -17,10 +40,7 @@ class LDPlayerGame(ManagedEmulatorEntry):
 @LDPlayerGame.connect(phase="runtime", group="info")
 async def rebuild_on_configuration_change(sender, event):
     """驱动捕获的配置改变时重建，名称与设置策略变化沿用当前控制器。"""
-    if (
-        event.field in {"force_kill_on_close", "max_wait_time", "path"}
-        and event.value != event.old_value
-    ):
+    if event.field in {"max_wait_time", "path"} and event.value != event.old_value:
         from auto_mas_core.host.core import GameManager
 
         await GameManager.rebuild_control(sender)

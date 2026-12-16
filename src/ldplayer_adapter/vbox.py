@@ -47,13 +47,18 @@
 import asyncio
 import os
 import shutil
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
 import psutil
+from auto_mas_core.devices import DeviceStatus
 from auto_mas_core.utils import IS_WINDOWS, get_logger, registry
 
-logger = get_logger("Emulator2 雷电 VBox 自愈")
+from .adb import AdbDevices, resolve_serial
+from .cli import LDPlayerCli
+
+logger = get_logger("雷电 VBox 自愈")
 
 #: 整机共用的 VBox COM 服务；杀它等于关掉所有雷电虚拟机。
 VBOX_SERVICE_PROCESS = "Ld9BoxSVC.exe"
@@ -211,3 +216,148 @@ def complete_vbox_runtime(runtime_dir: Path, install_dir: Path) -> list[str]:
             shutil.copy2(path, target)
             copied.append(str(relative))
     return copied
+
+
+_ZOMBIE_QUIT_TIMEOUT = 15.0
+#: 雷电修复工具的提示，自愈做不了或做了没用时都指到这里。
+_REPAIR_HINT = "请关闭所有雷电实例后运行雷电修复工具（安装目录下的 dnrepairer.exe）"
+
+
+async def ensure_runtime(cli: LDPlayerCli, idx: str) -> None:
+    runtime_dir = await asyncio.to_thread(resolve_vbox_runtime_dir)
+    if runtime_dir is None:
+        return
+    missing = await asyncio.to_thread(missing_runtime_sentinels, runtime_dir)
+    if not missing:
+        return
+
+    install_dir = cli.path.parent
+    logger.warning(
+        f"雷电 VBox 运行时 {runtime_dir} 缺少 {missing}，多半是雷电修复工具没修完；"
+        f"尝试从 {install_dir} 补回"
+    )
+    try:
+        copied = await asyncio.to_thread(
+            complete_vbox_runtime, runtime_dir, install_dir
+        )
+    except PermissionError as e:
+        raise RuntimeError(
+            f"雷电实例 {idx} 无法启动：VBox 运行时 {runtime_dir} 缺少 {missing}"
+            f"（雷电修复工具没修完），MAS 没有权限把文件补回去（{e}）。"
+            f"请以管理员身份运行，或{_REPAIR_HINT}"
+        ) from e
+
+    still_missing = await asyncio.to_thread(missing_runtime_sentinels, runtime_dir)
+    if still_missing:
+        raise RuntimeError(
+            f"雷电实例 {idx} 无法启动：VBox 运行时 {runtime_dir} 缺少 {still_missing}，"
+            f"雷电安装目录里也找不到可补的副本（已补 {len(copied)} 个），{_REPAIR_HINT}"
+        )
+    logger.warning(
+        f"已向雷电 VBox 运行时 {runtime_dir} 补回 {len(copied)} 个文件，继续启动实例 {idx}"
+    )
+
+
+async def probe_instances(cli: LDPlayerCli, adb: AdbDevices) -> dict[str, VmProbe]:
+    devices = await cli.instances()
+    serials = await adb.serials(fresh=True)
+    return {
+        idx: VmProbe(
+            in_android=device.in_android,
+            vbox_pid=device.vbox_pid,
+            serial_online=resolve_serial(
+                idx, serials, [other for other in devices if other != idx]
+            ).source
+            != "formula",
+        )
+        for idx, device in devices.items()
+    }
+
+
+async def vm_missing(cli: LDPlayerCli, adb: AdbDevices, idx: str) -> bool:
+    try:
+        probe = (await probe_instances(cli, adb)).get(idx)
+    except (OSError, ValueError, RuntimeError, TimeoutError) as error:
+        logger.debug(f"无法确认虚拟机状态，跳过修复: {error}")
+        return False
+    return probe is not None and vm_is_missing(probe)
+
+
+async def recover(cli: LDPlayerCli, adb: AdbDevices, idx: str, reason: str) -> None:
+    """只有确认整机没有运行中实例时才能尝试恢复服务。"""
+    running = await asyncio.to_thread(live_vm_pids)
+    if running:
+        raise RuntimeError(
+            f"雷电实例 {idx} 启动异常（{reason}），像是 {VBOX_SERVICE_PROCESS} 卡住了；"
+            f"但整机仍有 {len(running)} 个雷电虚拟机进程在运行（可能包括本实例尚未就绪的），"
+            f"重启该服务会把它们一起关掉。只有所有实例都异常时才会自动修复，"
+            f"请关闭所有雷电实例后再重试，或{_REPAIR_HINT}"
+        )
+
+    probes = await probe_instances(cli, adb)
+    if idx not in probes or not vm_is_missing(probes[idx]):
+        raise RuntimeError(f"雷电实例 {idx} 状态已变化，停止恢复服务")
+    healthy_others = sorted(
+        other
+        for other, probe in probes.items()
+        if other != str(idx)
+        and probe.in_android != 0
+        and not (probe.in_android == 1 and vm_is_missing(probe))
+    )
+    if healthy_others:
+        raise RuntimeError(
+            f"雷电实例 {idx} 启动异常（{reason}），像是 {VBOX_SERVICE_PROCESS} 卡住了；"
+            f"但实例 {', '.join(healthy_others)} 还在运行或正在启动，"
+            f"重启该服务会把它们一起关掉。只有所有实例都异常时才会自动修复，"
+            f"请关闭它们后再重试，或{_REPAIR_HINT}"
+        )
+
+    logger.warning(
+        f"雷电实例 {idx} 启动异常（{reason}），整机没有任何雷电虚拟机在运行、"
+        f"其他开着的实例也都是僵尸窗口，关闭该实例并重启 {VBOX_SERVICE_PROCESS} 后重试"
+    )
+    await _quit_zombie_instance(cli, idx)
+    try:
+        await restart_vbox_service()
+    except PermissionError as e:
+        raise RuntimeError(
+            f"雷电实例 {idx} 启动异常（{reason}），{e}；请以管理员身份运行，或{_REPAIR_HINT}"
+        ) from e
+
+
+async def _quit_zombie_instance(cli: LDPlayerCli, idx: str) -> None:
+    try:
+        await cli.run("quit", "--index", idx)
+    except (OSError, RuntimeError, TimeoutError) as error:
+        logger.warning(f"雷电实例 {idx} quit 失败: {error}")
+    deadline = time.monotonic() + _ZOMBIE_QUIT_TIMEOUT
+    while time.monotonic() < deadline:
+        if await cli.status(idx) == DeviceStatus.OFFLINE:
+            return
+        await asyncio.sleep(0.5)
+
+    try:
+        device = await cli.instance(idx)
+    except Exception as e:
+        raise RuntimeError(
+            f"雷电实例 {idx} 对 quit 无响应，且取不到进程信息: {e}"
+        ) from e
+    if device.pid > 0:
+        try:
+            proc = psutil.Process(device.pid)
+            proc.kill()
+            await asyncio.to_thread(proc.wait, 10)
+            logger.warning(
+                f"雷电实例 {idx} 对 quit 无响应，已结束播放器进程 {device.pid}"
+            )
+        except psutil.NoSuchProcess:
+            pass
+        except Exception as e:  # noqa: BLE001 - 下面按 list2 复核, 这里只记原因
+            logger.warning(f"结束雷电实例 {idx} 的播放器进程 {device.pid} 失败: {e}")
+
+    deadline = time.monotonic() + _ZOMBIE_QUIT_TIMEOUT
+    while time.monotonic() < deadline:
+        if await cli.status(idx) == DeviceStatus.OFFLINE:
+            return
+        await asyncio.sleep(0.5)
+    raise RuntimeError(f"雷电实例 {idx} 的窗口关不掉，无法自愈，{_REPAIR_HINT}")

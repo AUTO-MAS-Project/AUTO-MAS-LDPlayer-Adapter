@@ -18,27 +18,17 @@
 
 #   Contact: DLmaster_361@163.com
 
-"""雷电实例的 ADB 序列号解析：先按公式猜，再拿 ``adb devices`` 核。
-
-**为什么不能只靠公式。** 雷电的序列号约定是 ``emulator-{5554 + 2 × 原生索引}``，
-这条规律实测成立（连故意占住 5562/5563 再启动都没有位移），``ldconsole`` 自己
-执行 adb 命令时用的也是它。但它是**按索引推出来的，不是问出来的**：
-
-- 同一条 Emulator 2.0 配置纳管**两条雷电安装**时，两边的 0 号都推出 ``emulator-5554``，
-  现实里不可能两个都占住，必然有一个是错的
-- 端口真被别的程序占走时，我们无从知道
-
-**为什么旧的查询没用。** 旧实现是 ``get_adb_ports(vbox_pid)``，用 psutil 看 vbox 进程
-监听了哪个端口。实测雷电 14 的 ``Ld9BoxHeadless.exe`` **一个端口都不监听**（端口由所有
-实例共用的 ``VBoxNetNAT`` 持有），所以它永远返回 0、永远回落公式——那段查询在雷电 14 上
-是死代码。
-
-所以这里改成拿 ``adb devices`` 的真实结果去核对：**能核上就用核过的，核不上也不硬猜**。
-"""
+"""按实例序号匹配雷电 ADB 序列号，并排除其他模拟器占用的地址。"""
 
 import re
+import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal
+
+from auto_mas_core.utils import ProcessRunner, get_logger
+
+from .applaunch import is_package_missing, is_package_present
 
 #: 解析结果的来历。界面和日志要能区分「核过的」和「只是按公式推的」。
 SerialSource = Literal["verified", "recovered", "formula"]
@@ -123,3 +113,106 @@ def resolve_serial(
         return SerialResolution(unclaimed[0], "recovered")
 
     return SerialResolution(candidate, "formula")
+
+
+logger = get_logger("雷电 ADB")
+_ADB_CACHE_SECONDS = 5.0
+_ADB_QUERY_TIMEOUT = 10
+_OWNERSHIP_CACHE_SECONDS = 30.0
+_FOREIGN_MARKER_PACKAGES = ("com.mumu.store", "com.netease.mumu.cloner")
+
+
+class AdbDevices:
+    def __init__(self, directory: Path):
+        path = directory / "adb.exe"
+        self.path = path if path.is_file() else None
+        self._cache: tuple[list[str], float] = ([], 0)
+        self._ownership_cache: dict[str, tuple[bool, float]] = {}
+
+    async def serials(self, *, fresh: bool = False) -> list[str]:
+        if self.path is None:
+            return []
+        cached, expires = self._cache
+        if not fresh and time.monotonic() < expires:
+            return cached
+        try:
+            result = await ProcessRunner.run_process(
+                self.path, "devices", timeout=_ADB_QUERY_TIMEOUT, if_merge_std=True
+            )
+        except (OSError, RuntimeError, TimeoutError) as error:
+            logger.debug(f"查询 ADB 设备失败: {error}")
+            return []
+        serials = parse_adb_devices(result.stdout)
+        self._cache = (serials, time.monotonic() + _ADB_CACHE_SECONDS)
+        return serials
+
+    async def address(self, index: str, serials: list[str], others: list[str]) -> str:
+        outcome = resolve_serial(index, serials, others)
+        if await self._is_foreign_serial(outcome.serial):
+            return candidate_serial(index) if outcome.source == "recovered" else ""
+        return outcome.serial
+
+    async def _is_foreign_serial(self, serial: str) -> bool:
+        """这个序列号背后连的是不是别家的模拟器。
+
+        **为什么需要这一步。** ``emulator-NNNN`` 是 adb 的全局别名，谁占住回环上的
+        ``5554 + 2N`` 端口就归谁。实测 MuMu 6 除了自己的 ``127.0.0.1:16384``，
+        还会绑 ``127.0.0.1:5555``——正好是雷电 0 号的端口；而雷电绑的是
+        ``0.0.0.0:5555``，Windows 上更具体的绑定赢，回环流量因此进了 MuMu。
+        归属取决于两家的启动顺序，两个方向都实测到过，此时
+        :func:`~.adb.resolve_serial` 照样会把它标成「核对通过」。
+
+        判据用「认出别人」而不是「认出自己」，理由见 :data:`_FOREIGN_MARKER_PACKAGES`。
+        查不动（没有 adb、命令失败、设备掉线）时一律返回 ``False`` **且不缓存**：
+        拿不准就维持原样，不要凭一次查询失败把一台好设备判死。只有 ``pm path``
+        真打出 ``package:`` 行才算「装着别家的包」。
+        """
+        now = time.monotonic()
+        cached = self._ownership_cache.get(serial)
+        if cached is not None and now < cached[1]:
+            return cached[0]
+
+        adb_path = self.path
+        if adb_path is None:
+            return False
+
+        foreign = False
+        marker = ""
+        for package in _FOREIGN_MARKER_PACKAGES:
+            try:
+                result = await ProcessRunner.run_process(
+                    adb_path,
+                    "-s",
+                    serial,
+                    "shell",
+                    "pm",
+                    "path",
+                    package,
+                    timeout=_ADB_QUERY_TIMEOUT,
+                    if_merge_std=True,
+                )
+            except Exception as e:  # noqa: BLE001 - 查不动就不下结论, 见 docstring
+                logger.debug(f"核对 {serial} 的归属失败: {e}")
+                return False
+            output = result.stdout
+            if is_package_present(output):
+                foreign = True
+                marker = package
+                break
+            if not is_package_missing(output):
+                # 「device not found」「offline」这类：设备根本没连上，判不了归属，
+                # 也不能把这个结论缓存起来——它可能几秒后就上线了
+                logger.debug(f"核对 {serial} 的归属无结论: {output.strip()[:120]}")
+                return False
+
+        self._ownership_cache[serial] = (foreign, now + _OWNERSHIP_CACHE_SECONDS)
+        if foreign:
+            # 只在缓存未命中时说一次：getInfo 会被状态接口反复轮询，
+            # 每轮都记一条会把日志刷满
+            logger.warning(
+                f"ADB 序列号 {serial} 实际连到的是别家模拟器（装着 {marker}），"
+                f"不能当作雷电实例使用。MuMu 开着时就会这样：它的 127.0.0.1:16384 会出现在"
+                f" adb 设备列表里，还会占用回环 5555 端口（雷电 0 号的端口）；"
+                f"跑雷电任务时请避免同时开着 MuMu，0 号实例改用 1 号及以后的"
+            )
+        return foreign

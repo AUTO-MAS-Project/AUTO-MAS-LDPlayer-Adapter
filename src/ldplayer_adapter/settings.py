@@ -18,28 +18,24 @@
 
 #   Contact: DLmaster_361@163.com
 
-"""四项实例设置的读写规则——纯逻辑，不碰文件也不起进程。
+"""雷电实例设置、启动前快照和托管临时设置的恢复。"""
 
-**只有四项**：分辨率（含 DPI）、CPU 核数、内存、帧率。落到雷电 14 是 6 个 JSON 键。
-
-三条实测结论决定了这里的形状：
-
-1. **走文件，不走命令行。** ``ldconsole modify`` 根本没有帧率参数，CPU / 内存只收有限档位
-   （``--cpu 1|2|3|4`` 和 8 个内存档），一写就把本机实际生效的 6 核 / 6144 MB 降下去；
-   而且命令行没有读取能力。四个字段全在实例的 ``.config`` 里，``.vbox`` 不用碰。
-2. **雷电的 config 是懒 materialize 的**：刚 ``add`` 出来 11 键，启动过 28 键，
-   在界面里动过设置 90 键。所以「文件里没有这个键」不等于「没有值」——
-   28 键的实例没有 ``cpuCount``，但它实际跑在雷电默认的 6 核上。
-3. 因此**必须区分四种状态**，见 :data:`FieldState`。把「默认值」混进「已保存」，
-   界面就会声称用户保存过一个他从没设过的值。
-
-写入只提交用户真正改过的字段，其余键原样保留——见 :func:`apply_changes`。
-"""
-
+import asyncio
+import json
+import os
 import re
+import shutil
+from pathlib import Path
 from typing import Any
+from weakref import WeakValueDictionary
 
-from auto_mas_core.devices import FieldValue, InstanceSettings
+from auto_mas_core.devices import (
+    EmulatorExpect,
+    FieldValue,
+    InstanceSettings,
+    SettingsConflictError,
+)
+from auto_mas_core.utils import get_logger
 
 #: 对外字段名 → 实例配置里的路径。
 #:
@@ -218,3 +214,165 @@ def apply_changes(config: dict, changes: dict[str, int]) -> dict:
             cursor = cursor[key]
         cursor[path[-1]] = value
     return merged
+
+
+logger = get_logger("雷电实例设置")
+
+# 同一安装可由多条配置引用，关闭后的快照恢复必须与写设置共用锁。
+_LOCKS: WeakValueDictionary[tuple[asyncio.AbstractEventLoop, Path], asyncio.Lock] = (
+    WeakValueDictionary()
+)
+# 雷电开启去广告时会覆盖实例配置，这份短期快照和托管订阅的持久备份用途不同。
+_SNAPSHOTS: dict[Path, bytes] = {}
+_STABLE_FIELDS = {
+    "high_frame_rate": ("highFrameRate", "basicSettings.heightFrameRate"),
+    "vertical_sync": ("verticalSync", "basicSettings.verticalSync"),
+    "display_fps": ("displayFps", "basicSettings.displayFps"),
+    "auto_rotate": ("autoRotate", "basicSettings.autoRotate"),
+}
+
+
+class LDPlayerSettings:
+    def __init__(self, directory: Path):
+        self.root = directory.resolve() / "vms"
+
+    def _path(self, index: str) -> Path:
+        if not index.isdecimal():
+            raise ValueError(f"无效的雷电实例索引：{index}")
+        return self.root / "config" / f"leidian{index}.config"
+
+    def lock(self, index: str) -> asyncio.Lock:
+        key = (asyncio.get_running_loop(), self._path(index))
+        return _LOCKS.setdefault(key, asyncio.Lock())
+
+    def _read(self, index: str) -> dict:
+        data = json.loads(self._path(index).read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise TypeError(f"雷电实例 {index} 配置格式错误")
+        return data
+
+    def _view(self, index: str, config: dict) -> InstanceSettings:
+        try:
+            vbox = (self.root / f"leidian{index}" / "leidian.vbox").read_text(
+                encoding="utf-8", errors="replace"
+            )
+        except OSError:
+            vbox = None
+        return build_settings(config, vbox)
+
+    def _replace(self, index: str, data: dict) -> None:
+        path = self._path(index)
+        temp = path.with_suffix(".config.tmp")
+        temp.write_text(
+            json.dumps(data, ensure_ascii=False, indent=4), encoding="utf-8"
+        )
+        if path.exists():
+            shutil.copy2(path, path.with_suffix(".config.bak"))
+        os.replace(temp, path)
+        # 设置保存或任务恢复后，旧的开机快照不得覆盖这些改动。
+        _SNAPSHOTS.pop(path, None)
+
+    async def read(self, index: str) -> InstanceSettings:
+        try:
+            config = await asyncio.to_thread(self._read, index)
+        except (OSError, TypeError, ValueError) as error:
+            logger.warning(f"读取雷电实例 {index} 配置失败: {error}")
+            return build_settings(None, None, readable=False)
+        return await asyncio.to_thread(self._view, index, config)
+
+    async def write(
+        self,
+        index: str,
+        changes: dict[str, int],
+        expected: dict[str, int | None] | None = None,
+    ) -> dict[str, int]:
+        cleaned = validate_changes(changes)
+        async with self.lock(index):
+            raw = await asyncio.to_thread(self._read, index)
+            if expected:
+                current = await asyncio.to_thread(self._view, index, raw)
+                conflicts = detect_conflicts(current, expected, list(cleaned))
+                if conflicts:
+                    raise SettingsConflictError(conflicts)
+            await asyncio.to_thread(self._replace, index, apply_changes(raw, cleaned))
+        return cleaned
+
+    async def apply_stable_mode(self, index: str) -> list[str]:
+        async with self.lock(index):
+            raw = await asyncio.to_thread(self._read, index)
+            changed = []
+            for field, key in _STABLE_FIELDS.values():
+                if str(raw.get(key)).strip().casefold() != "false":
+                    raw[key] = False
+                    changed.append(field)
+            if changed:
+                await asyncio.to_thread(self._replace, index, raw)
+            return changed
+
+    async def backup(self, index: str) -> dict:
+        async with self.lock(index):
+            data = await asyncio.to_thread(self._read, index)
+            if not data:
+                raise RuntimeError(f"雷电实例 {index} 设置为空，不能生成可恢复的备份")
+            return data
+
+    async def apply_expect(self, index: str, expect: EmulatorExpect) -> None:
+        changes = {"width": expect.width, "height": expect.height}
+        if expect.dpi is not None:
+            changes["dpi"] = expect.dpi
+        async with self.lock(index):
+            raw = await asyncio.to_thread(self._read, index)
+            merged = apply_changes(raw, validate_changes(changes))
+            for attr, (_, key) in _STABLE_FIELDS.items():
+                value = getattr(expect, attr)
+                if value is not None:
+                    merged[key] = value
+            await asyncio.to_thread(self._replace, index, merged)
+
+    async def restore(self, index: str, backup: dict) -> None:
+        async with self.lock(index):
+            await asyncio.to_thread(self._replace, index, backup)
+
+    async def before_launch(self, index: str, enabled: bool) -> None:
+        """调用方持有实例锁。仅在去广告启用时保留原始文件。"""
+        path = self._path(index)
+        if not enabled:
+            _SNAPSHOTS.pop(path, None)
+        elif path not in _SNAPSHOTS:
+            try:
+                _SNAPSHOTS[path] = await asyncio.to_thread(path.read_bytes)
+            except OSError as error:
+                logger.warning(f"读取雷电实例 {index} 启动前快照失败: {error}")
+
+    async def after_close(self, index: str, enabled: bool) -> None:
+        """调用方持有实例锁。等雷电回写完成再校验，失败则保留快照。"""
+        path = self._path(index)
+        if not enabled:
+            _SNAPSHOTS.pop(path, None)
+            return
+        snapshot = _SNAPSHOTS.get(path)
+        if snapshot is None:
+            return
+        await asyncio.sleep(3)
+        try:
+            try:
+                current = await asyncio.to_thread(path.read_bytes)
+            except FileNotFoundError:
+                current = None
+            if current != snapshot:
+                temp = path.with_suffix(".config.tmp")
+                await asyncio.to_thread(temp.write_bytes, snapshot)
+                await asyncio.to_thread(os.replace, temp, path)
+        except OSError as error:
+            logger.warning(f"恢复雷电实例 {index} 配置快照失败: {error}")
+            return
+        _SNAPSHOTS.pop(path, None)
+
+    def discard(self, index: str) -> None:
+        path = self._path(index)
+        _SNAPSHOTS.pop(path, None)
+        for suffix in (".config.bak", ".config.tmp"):
+            try:
+                path.with_suffix(suffix).unlink(missing_ok=True)
+            except OSError as error:
+                logger.warning(f"清理雷电实例 {index} 设置备份失败: {error}")

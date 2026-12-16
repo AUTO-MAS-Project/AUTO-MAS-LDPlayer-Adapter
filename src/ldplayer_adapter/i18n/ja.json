@@ -1,3 +1,16 @@
 {
-  "plugins.ldplayer_adapter.display_name": "LDPlayer エミュレーター"
+  "plugins.ldplayer_adapter.display_name": "LDPlayer エミュレーター",
+  "plugins.ldplayer_adapter.game.config.info.name.label": "表示名",
+  "plugins.ldplayer_adapter.game.config.info.name.tip": "ゲーム管理や自動実行の設定で LDPlayer のインストール先を区別するための名前です。LDPlayer のマルチインスタンスマネージャー内の名前は変わりません。",
+  "plugins.ldplayer_adapter.game.config.info.concurrent_execution.label": "複数のインスタンスを同時実行",
+  "plugins.ldplayer_adapter.game.config.info.concurrent_execution.tip": "複数のインスタンスでタスクを同時に実行できます。PC の性能上、複数のエミュレーターを同時に動かせない場合は、対象の設定すべてでオフにしてください。タスクは順番に実行され、手動での同時起動には影響しません。",
+  "plugins.ldplayer_adapter.game.config.info.path.label": "LDPlayer コンソールのパス",
+  "plugins.ldplayer_adapter.game.config.info.path.tip": "インスタンスの検索、起動、終了に使用する LDPlayer のインストール先の ldconsole.exe を選択します。",
+  "plugins.ldplayer_adapter.game.config.info.max_wait_time.label": "タイムアウト",
+  "plugins.ldplayer_adapter.game.config.info.max_wait_time.unit": "秒",
+  "plugins.ldplayer_adapter.game.config.info.max_wait_time.tip": "コマンドの実行やインスタンスの起動・終了待ちなど、各段階の待ち時間の上限です。起動に時間がかかる場合は値を大きくしてください。",
+  "plugins.ldplayer_adapter.game.config.info.stable_mode.label": "安定動作設定を自動適用",
+  "plugins.ldplayer_adapter.game.config.info.stable_mode.tip": "タスク開始時と、待機中のインスタンスを手動で起動する前および終了した後に、高フレームレート、垂直同期、FPS 表示、自動回転を無効にします。この設定をオフにしても元には戻りません。",
+  "plugins.ldplayer_adapter.game.config.info.config_guard.label": "インスタンス設定を自動復元",
+  "plugins.ldplayer_adapter.game.config.info.config_guard.tip": "タスク開始時と、待機中のインスタンスを手動で起動する前および終了した後に、保存済みの解像度、DPI、CPU、メモリ、フレームレートを復元します。未保存の項目は変更しません。"
 }

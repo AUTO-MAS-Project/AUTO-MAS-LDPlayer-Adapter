@@ -1,3 +1,16 @@
 {
-  "plugins.ldplayer_adapter.display_name": "LDPlayer-Emulatoradapter"
+  "plugins.ldplayer_adapter.display_name": "LDPlayer-Emulatoradapter",
+  "plugins.ldplayer_adapter.game.config.info.name.label": "Anzeigename",
+  "plugins.ldplayer_adapter.game.config.info.name.tip": "Dieser Name kennzeichnet die LDPlayer-Installation in der Spielverwaltung und den Aufgabeneinstellungen. Die Instanznamen in LDPlayer bleiben unverändert.",
+  "plugins.ldplayer_adapter.game.config.info.concurrent_execution.label": "Instanzen parallel ausführen",
+  "plugins.ldplayer_adapter.game.config.info.concurrent_execution.tip": "Aufgaben können mehrere Instanzen gleichzeitig nutzen. Wenn der PC dafür zu langsam ist, schalten Sie die Option in allen betroffenen Konfigurationen aus. Die Aufgaben laufen dann nacheinander. Manuell können Sie weiterhin mehrere Instanzen starten.",
+  "plugins.ldplayer_adapter.game.config.info.path.label": "Pfad zur LDPlayer-Konsole",
+  "plugins.ldplayer_adapter.game.config.info.path.tip": "Wählen Sie ldconsole.exe im Installationsordner von LDPlayer, um Instanzen aufzulisten, zu starten und zu schließen.",
+  "plugins.ldplayer_adapter.game.config.info.max_wait_time.label": "Zeitlimit pro Schritt",
+  "plugins.ldplayer_adapter.game.config.info.max_wait_time.unit": "s",
+  "plugins.ldplayer_adapter.game.config.info.max_wait_time.tip": "Legt fest, wie lange ein einzelner Schritt dauern darf, etwa ein Befehl oder das Warten auf den Start oder das Beenden einer Instanz. Erhöhen Sie den Wert, wenn LDPlayer langsam startet.",
+  "plugins.ldplayer_adapter.game.config.info.stable_mode.label": "Stabilitätseinstellungen anwenden",
+  "plugins.ldplayer_adapter.game.config.info.stable_mode.tip": "Deaktiviert hohe Bildrate, VSync, FPS-Anzeige und automatische Drehung bei Aufgabenbeginn, vor dem manuellen Start einer freien Instanz und nach dem Beenden. Beim Ausschalten bleiben die Änderungen erhalten.",
+  "plugins.ldplayer_adapter.game.config.info.config_guard.label": "Instanzeinstellungen wiederherstellen",
+  "plugins.ldplayer_adapter.game.config.info.config_guard.tip": "Stellt gespeicherte Werte für Auflösung, DPI, CPU, RAM und Bildrate bei Aufgabenbeginn, vor dem manuellen Start einer freien Instanz und nach dem Beenden wieder her. Andere Werte bleiben unverändert."
 }

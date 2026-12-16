@@ -18,36 +18,10 @@
 
 #   Contact: DLmaster_361@163.com
 
-"""Emulator 2.0 的「带包启动」：模拟器起来之后，再把应用拉起来。
+"""雷电实例在线后单独启动应用。已运行的实例会忽略 launch 的包名参数。
 
-**为什么不用两家「启动模拟器时带包」的参数。** 雷电的 ``ldconsole launch --packagename``
-和 MuMu 的 ``control launch -pkg`` 看着能一步到位，实际有两个硬伤：
-
-- **模拟器已经在跑时整条参数被吞掉。** 两家的 ``open`` 都是先查状态、在线就直接
-  返回，包名根本没机会被用上。MAS 里模拟器常常是上一个用户留下来的，于是「带包
-  启动」偏偏在最需要它的场景里一次都不生效。
-- **返回码只代表命令被收下了**，不代表应用真起来了；两家都不提供「起没起来」的回执。
-
-所以这里拆成两步：先让模拟器在线（仍交给各家原生 ``launch``，但**不带包名**），
-再单独把应用拉起来，并**确认它真的到了前台**。
-
-**第二步为什么三路齐发。** 拉应用有三条路，各有各的坑，实测（明日方舟）：
-
-===============  ===========  ===========
-路子             MuMu 6       雷电 14
-===============  ===========  ===========
-厂商 CLI         0.06s        0.06s
-``monkey``       0.05s        **不存在**（返回码 127）
-``am start``     0.03s        0.06s
-===============  ===========  ===========
-
-雷电的镜像里根本没有 ``monkey`` 这个二进制，所以任何「以 monkey 为主、其余兜底」的
-排法在雷电上都要先白等一轮超时。三条都是同一个 MAIN/LAUNCHER 意图，Android 会把重复
-的那几次归并成「把已有任务提到前台」——实测齐发只产生一个 task，不会重复拉起——
-那就没有理由排队，一起发出去再统一等一次前台即可。
-
-对外只有一个入口 :func:`ensure_app_running`，它接「怎么执行 adb」和「怎么调厂商 CLI」
-两个回调，所以整条决策链可以脱离真实模拟器测试。
+部分镜像没有 monkey，am start 又依赖解析出的组件名。并行发送可用的启动命令，
+最终以应用进入前台为准，避免把控制台接受命令当作启动成功。
 """
 
 import asyncio
@@ -55,16 +29,15 @@ import re
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from auto_mas_core.devices import DeviceBase, DeviceInfo
 from auto_mas_core.utils import ProcessRunner, get_logger
 
-from .installation import InstallationConfig as EmulatorConfig
+from .cli import LDPlayerCli
 
-logger = get_logger("Emulator2 应用启动")
+logger = get_logger("雷电应用启动")
 
 #: 单条 adb 命令的超时。dumpsys / pm 都是设备本地查询, 卡住基本只会是 adb 自己没起来。
 _ADB_TIMEOUT = 20.0
@@ -128,7 +101,6 @@ LaunchReason = Literal[
     "launched",
     "not-installed",
     "no-adb",
-    "no-store",
     "boot-timeout",
     "launch-timeout",
 ]
@@ -136,10 +108,6 @@ LaunchReason = Literal[
 #: 执行一条 adb 命令的回调: ``await run(*args, timeout=...) -> (返回码, 合并输出)``。
 #: 约定**永不抛异常**——执行不了就返回一个非 0 返回码, 让上层照常走超时逻辑。
 AdbRunner = Callable[..., Awaitable[tuple[int, str]]]
-
-#: 用模拟器自己的命令启动应用的回调（雷电 ``runapp`` / MuMu ``control app launch``）。
-#: 结果不看——和另外两路一样, 起没起来一律以「有没有进前台」为准。
-VendorLauncher = Callable[[], Awaitable[object]]
 
 
 @dataclass(frozen=True)
@@ -174,29 +142,12 @@ def is_package_foreground(dumpsys_output: str, package_name: str) -> bool:
 
 
 def is_package_missing(pm_path_output: str) -> bool:
-    """从 ``pm path <包名>`` 的输出里判断这个包是否**确定没装**。
-
-    判据是「输出彻底为空」，**不能看返回码**。实测（MuMu 6 / Android 15）：
-
-    - 装了：返回码 0，打印 ``package:/system/system_ext/priv-app/Settings/Settings.apk``
-    - 没装：返回码 **1**，输出为空
-    - 设备掉线：返回码同样是 1，但会打印 ``adb.exe: device '...' not found``
-
-    后两种返回码一样，只有输出能分开；按返回码判会把掉线误报成「没装」，
-    按返回码 0 判则永远判不出没装——那条分支就成了死代码。
-    """
+    """缺包与掉线都可能返回 1，只有 pm path 输出为空时才能判断缺包。"""
     return not (pm_path_output or "").strip()
 
 
 def is_package_present(pm_path_output: str) -> bool:
-    """从 ``pm path <包名>`` 的输出里判断这个包是否**确定装了**。
-
-    与 :func:`is_package_missing` 不是互补的：设备掉线时 adb 打印
-    ``adb.exe: device 'emulator-5562' not found``——既不是「空」也不是「装了」。
-    2026-09-12 生产实测就栽在这里：拿「非空」当「装了」，把所有**关着的**雷电实例
-    都判成了 MuMu，缓存 30 秒后实例启动时 ADB 地址被清空、MAA 直接报连接异常。
-    只有真正的 ``package:`` 行才算装了。
-    """
+    """只认 package: 行，避免把掉线时的错误信息当作已安装的证据。"""
     return any(
         line.strip().startswith("package:")
         for line in (pm_path_output or "").splitlines()
@@ -256,22 +207,10 @@ def parse_launch_component(resolve_output: str, package_name: str) -> str | None
 
 
 def build_adb_runner(adb_path: Path | None, adb_address: str) -> AdbRunner:
-    """把「哪个 adb、哪台设备」包成一个只接命令参数的执行器。
+    """仅在发现连接失效时断开重试，避免清除正常连接上的 adb forward。
 
-    ``adb_path`` 为 ``None`` 时回退系统 ``adb``, 与 :meth:`DeviceBase.get_adb_path`
-    的约定一致。
-
-    执行器**吞掉所有异常**并转成 ``(-1, 错误文本)``: 上层是轮询逻辑, 一次执行失败
-    应该继续等下一轮, 而不是把整个启动流程炸掉。
-
-    **发命令前不碰连接**: 只有命令输出表明连接已失效时, 才 ``disconnect`` + ``connect``
-    重连一次再试。预先连一次没有用——两台 MuMu 互相顶掉 5037 的 server 之后, 那条僵尸
-    连接照样让 ``connect`` 回成功、命令却全报 offline; 而预先断连会把别人在同一个 server
-    上给这台设备建的 ``adb forward`` 一并删掉（在已经开着的模拟器里点「打开游戏中心」
-    就会走这条路径）, 还会把唯一一次故障重连的机会提前用掉。
-
-    ``host:port`` 与 ``emulator-5554`` 这类原生序列号的恢复方式不同: ``connect`` 只认
-    前者, 后者断开一次让 adb server 自己重新扫到就够了。
+    TCP 地址需要主动重连，原生序列号由 adb server 重新发现。命令异常转换为
+    返回码和诊断文本，交给上层轮询处理。
     """
     program: Path | str = adb_path if adb_path is not None else "adb"
     tcp_address = ":" in adb_address
@@ -336,9 +275,7 @@ def build_adb_runner(adb_path: Path | None, adb_address: str) -> AdbRunner:
 # ---- 编排 -----------------------------------------------------------------
 
 
-async def _wait_boot_completed(
-    run_adb: AdbRunner, deadline: float, poll_seconds: float
-) -> tuple[bool, str]:
+async def _wait_boot_completed(run_adb: AdbRunner, deadline: float) -> tuple[bool, str]:
     """等 Android 起完, 返回 (是否起完, 最后一次 adb 的「返回码 输出」)。
 
     模拟器进程在线不等于系统可用: 各家原生 ``launch`` 一返回就报在线, 此时 adb 常常
@@ -347,18 +284,17 @@ async def _wait_boot_completed(
     超时要把最后一次 adb 返回带出去: 「系统还没起完」和「adb 命令根本执行不了」
     (路径失效之类) 都会走到这里, 只报一句超时分不出是哪种。
     """
-    code, output = -1, ""
     while True:
         code, output = await run_adb("shell", "getprop", "sys.boot_completed")
         if code == 0 and output.strip() == "1":
             return True, f"{code} {output.strip()}"
         if time.monotonic() >= deadline:
             return False, f"{code} {output.strip()}"
-        await asyncio.sleep(poll_seconds)
+        await asyncio.sleep(_POLL_SECONDS)
 
 
 async def _wait_foreground(
-    run_adb: AdbRunner, package_name: str, deadline: float, poll_seconds: float
+    run_adb: AdbRunner, package_name: str, deadline: float
 ) -> tuple[bool, str]:
     """轮询到应用出现在前台为止, 返回 (是否到前台, 最后一次输出)。"""
     output = ""
@@ -368,62 +304,32 @@ async def _wait_foreground(
             return True, output
         if time.monotonic() >= deadline:
             return False, output
-        await asyncio.sleep(poll_seconds)
+        await asyncio.sleep(_POLL_SECONDS)
 
 
-async def ensure_app_running(
-    run_adb: AdbRunner,
+async def launch_app(
+    cli: LDPlayerCli,
+    index: str,
+    adb_path: Path | None,
+    address: str | None,
     package_name: str,
     *,
-    boot_timeout: float,
-    launch_timeout: float,
-    vendor_launch: VendorLauncher | None = None,
-    poll_seconds: float = _POLL_SECONDS,
-    label: str = "",
-    failure_hint: Callable[[str], str] | None = None,
+    store: bool = False,
 ) -> AppLaunchResult:
-    """确保某个包在设备上跑起来并到了前台。
-
-    顺序: 等开机完成 → 查是否安装 → 已在前台就直接返回 → 三路齐发 → 等前台。
-
-    三条路各有各的坑（雷电没有 ``monkey``、``am start`` 要组件名、厂商 CLI 各家不同），
-    但都是同一个 LAUNCHER 意图, 一起发不会重复拉起, 见模块开头的实测表。
-
-    Parameters
-    ----------
-    run_adb
-        执行 adb 命令的回调, 见 :data:`AdbRunner`。
-    package_name
-        要启动的包名。
-    boot_timeout
-        等 ``sys.boot_completed`` 的秒数。
-    launch_timeout
-        发完启动命令之后, 等应用进前台的秒数。
-    vendor_launch
-        用模拟器自己的命令启动应用的回调, 见 :data:`VendorLauncher`;
-        ``None`` 表示这台没有可用的厂商命令, 只发 adb 那两路。
-    poll_seconds
-        轮询间隔。
-    label
-        日志前缀, 通常是设备号。
-    failure_hint
-        把最后一条 adb 输出翻译成排查建议的回调, ``None`` 表示不加。只有确认这台
-        设备走共享 5037 的调用方（MuMu、雷电）才传 :func:`describe_adb_failure`;
-        ModAVD 走 ``modavd adb`` 的私有 server, 「关掉其它模拟器、换个端口」对它没有
-        意义, 这种情况保留原始 adb 报错即可。
-
-    Returns
-    -------
-    AppLaunchResult
-        **不抛异常**: 拉不起来是「这次没成」, 不该把已经开好的模拟器一起判失败。
-    """
-    prefix = f"设备 #{label} " if label else ""
+    if not address:
+        return AppLaunchResult(False, "no-adb")
+    run_adb = build_adb_runner(adb_path, address)
+    boot_timeout = min(cli.timeout, _BOOT_TIMEOUT_CAP)
+    launch_timeout = (
+        _STORE_LAUNCH_TIMEOUT if store else min(cli.timeout, _LAUNCH_TIMEOUT_CAP)
+    )
+    prefix = f"雷电实例 #{index} "
 
     booted, boot_detail = await _wait_boot_completed(
-        run_adb, time.monotonic() + boot_timeout, poll_seconds
+        run_adb, time.monotonic() + boot_timeout
     )
     if not booted:
-        hint = failure_hint(boot_detail) if failure_hint is not None else ""
+        hint = describe_adb_failure(boot_detail)
         logger.warning(
             f"{prefix}等待系统启动完成超时，跳过启动 {package_name}"
             f"（最后一次 adb 返回: {boot_detail}）{hint}"
@@ -454,6 +360,7 @@ async def ensure_app_running(
     component = parse_launch_component(resolved, package_name)
 
     attempts: list[Awaitable[object]] = [
+        cli.run("runapp", "--index", index, "--packagename", package_name),
         run_adb(
             "shell",
             "monkey",
@@ -462,10 +369,8 @@ async def ensure_app_running(
             "-c",
             "android.intent.category.LAUNCHER",
             "1",
-        )
+        ),
     ]
-    if vendor_launch is not None:
-        attempts.append(vendor_launch())
     if component is not None:
         attempts.append(run_adb("shell", "am", "start", "-n", component))
 
@@ -479,7 +384,7 @@ async def ensure_app_running(
     await asyncio.gather(*attempts, return_exceptions=True)
 
     arrived, detail = await _wait_foreground(
-        run_adb, package_name, time.monotonic() + launch_timeout, poll_seconds
+        run_adb, package_name, time.monotonic() + launch_timeout
     )
     if arrived:
         if was_running:
@@ -490,153 +395,3 @@ async def ensure_app_running(
 
     logger.warning(f"{prefix}启动 {package_name} 超时，应用未进入前台")
     return AppLaunchResult(False, "launch-timeout", detail)
-
-
-# ---- 后端接线 -------------------------------------------------------------
-
-
-class AppLaunchMixin(DeviceBase):
-    """给 Emulator 2.0 的后端补上「模拟器起来之后再启动应用」。
-
-    放在 MRO 里各家原生管理器**前面**，:meth:`open` 里的 ``super().open(idx)``
-    落到原生实现，并**有意不把包名传下去**——理由见模块开头。
-
-    继承 ``DeviceBase`` 只是为了让 ``getInfo`` / ``get_adb_path`` 这些依赖在签名上
-    可见；``config`` 由两家后端各自的构造函数赋值，这里只声明类型。
-    """
-
-    config: EmulatorConfig
-
-    #: 这家模拟器自带的游戏中心 / 应用商店的包名，``None`` 表示没有。
-    #: 界面上「打开游戏中心」按钮走 :meth:`open_store`，靠它决定拉哪个包。
-    store_package: str | None = None
-
-    async def vendor_launch_app(self, idx: str, package_name: str) -> object:
-        """用这家模拟器自己的命令启动应用。
-
-        默认不实现，返回 ``None`` 表示这台只走 adb 两路。两家后端各自覆盖它
-        （雷电 ``runapp``、MuMu ``control app launch``）。
-        """
-        return None
-
-    async def prepare_launch(self, idx: str) -> None:
-        """启动模拟器之前的一步。默认什么都不做，两家后端各自覆盖（雷电在这里应用「大雷主人模式」）。
-
-        这一步失败不该拦住模拟器启动：覆盖时自己记警告；万一漏了抛出来，
-        :meth:`open` 也只记一条警告继续往下走。
-        """
-
-    async def after_boot(self, idx: str, info: DeviceInfo) -> None:
-        """模拟器在线之后、拉应用之前的一步。默认什么都不做（MuMu 在这里应用「大雷主人模式」）。
-
-        约束同 :meth:`prepare_launch`。
-        """
-
-    async def open(self, idx: str, package_name: str = "") -> DeviceInfo:
-        """启动设备；给了包名就在设备就绪后把应用也拉起来。
-
-        不给包名时行为与原生实现完全一致，只开模拟器——中间多出的两个钩子默认是空的。
-
-        应用拉不起来照常返回，**唯独等不到系统启动完成时抛异常**：那说明整个等待期内
-        adb 要么连不上这台设备、要么安卓一直没起完，脚本接手也只会报 ADB 连接异常。
-        在这里判失败，调用方会按「模拟器启动失败」关掉它再重试，而不是带着一台用不了的
-        模拟器往下跑。
-
-        拉应用的结果放在返回值的 ``app_launch`` 里（原因码，见 :data:`LaunchReason`）：调用方要
-        分清应用是这次冷启动的（``launched``，还在加载），还是进程本来就在（在前台
-        ``already-running``、在后台被切回前台 ``resumed``）。
-        """
-        try:
-            await self.prepare_launch(idx)
-        except Exception as e:  # noqa: BLE001 - 钩子失败不拦启动
-            logger.warning(f"启动前钩子失败，实例 {idx} 照常启动: {e}")
-        # 具体厂商驱动在 MRO 中提供下一个 open 实现。
-        info = await super().open(idx)  # type: ignore[safe-super]  # pyright: ignore[reportAbstractUsage]
-        try:
-            await self.after_boot(idx, info)
-        except Exception as e:  # noqa: BLE001 - 同上
-            logger.warning(f"启动后钩子失败，实例 {idx} 继续: {e}")
-        if package_name:
-            result = await self.launch_app(idx, package_name, info)
-            if result.reason == "boot-timeout":
-                raise RuntimeError(
-                    f"实例 {idx} 已在线，但等待安卓系统启动完成超时"
-                    f"（ADB {info.adb_address}）: {result.detail}"
-                )
-            # 复制一份再填：后端可能把同一个 DeviceInfo 留作缓存
-            info = replace(info, app_launch=result.reason)
-        return info
-
-    async def launch_app(
-        self,
-        idx: str,
-        package_name: str,
-        info: DeviceInfo | None = None,
-        *,
-        launch_timeout: float | None = None,
-    ) -> AppLaunchResult:
-        """在**已经在线**的设备上把应用拉起来。
-
-        单独暴露出来是为了「模拟器本来就开着」这种场景——调用方不必为了拉个应用
-        再走一遍 :meth:`open`。
-
-        拉不起来只记警告并把结果返回，**不抛异常**：模拟器已经开好了，把整次启动
-        判成失败反而更糟，脚本自己那套启动流程还有机会兜住。
-
-        ``launch_timeout`` 是等应用进前台的秒数；不给就按 ``MaxWaitTime`` 与
-        :data:`_LAUNCH_TIMEOUT_CAP` 取小。界面上一次点击触发的启动应该传一个短得多的值——
-        用户在盯着按钮转圈，等不起 45 秒。
-        """
-        if info is None:
-            info = (await self.getInfo(idx))[idx]
-
-        if not info.adb_address:
-            # 没地址就别拿 `-s ""` 去碰运气：多半是序列号被别家模拟器占了，
-            # 具体原因 getInfo 已经记过一条，这里只说明本次没启动
-            logger.warning(f"设备 #{idx} 没有可用的 ADB 地址，跳过启动 {package_name}")
-            return AppLaunchResult(False, "no-adb")
-
-        # 两个上限都取 min：这一步是加在原有启动流程后面的，等不到就该让位给
-        # 脚本自己的启动流程，不能按 MaxWaitTime 把整条代理拖住
-        max_wait = float(self.config.Info.MaxWaitTime)
-        if launch_timeout is None:
-            launch_timeout = min(max_wait, _LAUNCH_TIMEOUT_CAP)
-        return await ensure_app_running(
-            build_adb_runner(self.get_adb_path(), info.adb_address),
-            package_name,
-            boot_timeout=min(max_wait, _BOOT_TIMEOUT_CAP),
-            launch_timeout=launch_timeout,
-            vendor_launch=lambda: self.vendor_launch_app(idx, package_name),
-            label=str(idx),
-            failure_hint=describe_adb_failure,
-        )
-
-    async def open_store(self, idx: str) -> AppLaunchResult:
-        """打开这家模拟器自带的游戏中心 / 应用商店。
-
-        给界面上的「打开游戏中心」按钮用：雷电开启「大雷主人模式」之后 launcher 会把游戏中心
-        从桌面和应用列表里过滤掉（包没禁、``am start`` 照常），用户没有别的入口。
-        没有商店的后端直接返回 ``no-store``，不去碰设备。
-        """
-        if not self.store_package:
-            logger.warning(f"设备 #{idx} 所属的模拟器没有游戏中心，无法打开")
-            return AppLaunchResult(False, "no-store")
-        return await self.launch_app(
-            idx, self.store_package, launch_timeout=_STORE_LAUNCH_TIMEOUT
-        )
-
-
-__all__ = [
-    "AdbRunner",
-    "AppLaunchMixin",
-    "AppLaunchResult",
-    "LaunchReason",
-    "build_adb_runner",
-    "describe_adb_failure",
-    "ensure_app_running",
-    "is_package_foreground",
-    "is_package_missing",
-    "is_stale_connection",
-    "is_process_running",
-    "parse_launch_component",
-]

@@ -1,3 +1,16 @@
 {
-  "plugins.ldplayer_adapter.display_name": "雷电模拟器适配"
+  "plugins.ldplayer_adapter.display_name": "雷电模拟器适配",
+  "plugins.ldplayer_adapter.game.config.info.name.label": "显示名称",
+  "plugins.ldplayer_adapter.game.config.info.name.tip": "在游戏管理和托管配置中区分不同的雷电安装。修改后不会更改雷电多开器中的实例名称。",
+  "plugins.ldplayer_adapter.game.config.info.concurrent_execution.label": "允许多开同时运行",
+  "plugins.ldplayer_adapter.game.config.info.concurrent_execution.tip": "开启后可同时托管多个实例。若电脑性能不足，无法同时运行多个模拟器，请在相关配置中都关闭此项，让托管任务依次运行。手动多开不受影响。",
+  "plugins.ldplayer_adapter.game.config.info.path.label": "雷电控制台路径",
+  "plugins.ldplayer_adapter.game.config.info.path.tip": "请选择雷电安装目录下的 ldconsole.exe，用于查找、启动和关闭实例。",
+  "plugins.ldplayer_adapter.game.config.info.max_wait_time.label": "操作超时",
+  "plugins.ldplayer_adapter.game.config.info.max_wait_time.unit": "秒",
+  "plugins.ldplayer_adapter.game.config.info.max_wait_time.tip": "设置执行管理命令、等待实例启动或关闭等操作的最长等待时间。各阶段分别计时。若模拟器启动较慢，可适当调大。",
+  "plugins.ldplayer_adapter.game.config.info.stable_mode.label": "自动应用稳定设置",
+  "plugins.ldplayer_adapter.game.config.info.stable_mode.tip": "托管任务开始使用实例时，自动关闭高帧率、垂直同步、帧率显示和自动旋转。在游戏管理中手动启动空闲实例前、关闭后也会执行。关闭此项不会还原原有设置。",
+  "plugins.ldplayer_adapter.game.config.info.config_guard.label": "自动恢复实例设置",
+  "plugins.ldplayer_adapter.game.config.info.config_guard.tip": "托管任务开始使用实例时，按已保存的基准恢复分辨率、DPI、CPU、内存和帧率。在游戏管理中手动启动空闲实例前、关闭后也会执行。未记录基准的项目保持不变。"
 }

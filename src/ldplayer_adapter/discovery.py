@@ -3,8 +3,15 @@
 import os
 import re
 from pathlib import Path
+from typing import Annotated
 
+from auto_mas_core import path_policy
 from auto_mas_core.utils import IS_WINDOWS, registry
+from pydantic import TypeAdapter
+
+_INSTALL_PATH: TypeAdapter[Path | None] = TypeAdapter(
+    Annotated[Path | None, path_policy(kind="any", must_exist=True)]
+)
 
 _KEYWORDS = ("LDPlayer", "雷电模拟器", "leidian", "XuanZhi LDPlayer")
 _UNINSTALL_ROOTS = ("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall",) + (
@@ -60,7 +67,7 @@ def _merge_unquoted_path_tokens(s: str) -> str:
     if Path(candidate).is_file():
         return candidate
     for extra in parts[1:]:
-        if extra.startswith("/") or extra.startswith("-"):
+        if extra.startswith(("/", "-")):
             break
         trial = _strip_icon_index_suffix(f"{candidate} {extra}")
         if Path(trial).is_file():
@@ -100,9 +107,9 @@ def _extract_path_from_command(value: str) -> str:
 
 
 def resolve_installation(raw: str) -> str | None:
-    """从旧安装目录、控制台或旁路程序位置定位雷电控制台。"""
-    candidate = Path(_normalize_fs_path_candidate(raw))
-    if not candidate.exists():
+    """从安装目录、快捷方式或播放器定位同一安装的雷电控制台。"""
+    candidate = _INSTALL_PATH.validate_python(_normalize_fs_path_candidate(raw))
+    if candidate is None:
         return None
     directory = candidate if candidate.is_dir() else candidate.parent
     for base in (directory, *directory.parents[:3]):
