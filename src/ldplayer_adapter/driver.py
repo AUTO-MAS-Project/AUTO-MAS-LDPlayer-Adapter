@@ -155,8 +155,11 @@ class LDPlayerDriver:
                 await self._mute(index)
             elif silent:
                 # 已在线的实例只接管本来就隐藏的窗口所属的弹窗。
-                instance = await self.cli.instance(index)
-                self.windows.guard_popups(index, instance.top_hwnd)
+                try:
+                    instance = await self.cli.instance(index)
+                    self.windows.guard_popups(index, instance.top_hwnd)
+                except (OSError, RuntimeError, ValueError) as error:
+                    logger.warning(f"跳过雷电实例 {index} 的弹窗接管: {error}")
             if package:
                 launch = await launch_app(
                     self.cli, index, self.adb.path, info.adb_address, package

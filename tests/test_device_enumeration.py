@@ -6,11 +6,12 @@ from unittest.mock import AsyncMock
 import pytest
 import pytest_asyncio
 from auto_mas_core import TRIGGER_TICKET
-from auto_mas_core.devices import DeviceStatus
+from auto_mas_core.devices import DeviceInfo, DeviceStatus
 from auto_mas_core.services import BackgroundTaskManager
 from auto_mas_core.utils import ProcessResult, ProcessRunner
 
 from ldplayer_adapter import cli, driver
+from ldplayer_adapter.applaunch import AppLaunchResult
 from ldplayer_adapter.config import LDPlayerGame
 from ldplayer_adapter.control import Control
 
@@ -52,14 +53,27 @@ async def adapter(tmp_path, monkeypatch):
     return game, control, console
 
 
+@pytest_asyncio.fixture
+async def silent_driver(adapter, monkeypatch):
+    _, control, _ = adapter
+    ld = control.driver
+    monkeypatch.setattr(driver, "IS_WINDOWS", True)
+    ld.group = BackgroundTaskManager.register_group(
+        "test-ld-launch", max_running=2, max_retained=2
+    )
+    try:
+        yield ld
+    finally:
+        await BackgroundTaskManager.unregister_group(ld.group, timeout=2)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("recover", [False, True], ids=["manual-start", "recovery"])
 async def test_silent_takeover_only_hides_and_mutes_its_own_launch(
-    adapter, monkeypatch, recover
+    silent_driver, monkeypatch, recover
 ):
     """手动启动只等上线；若确认虚拟机故障，自愈重新启动才进入静默。"""
-    _, control, _ = adapter
-    ld = control.driver
+    ld = silent_driver
     state = 2
     actions = []
 
@@ -89,7 +103,6 @@ async def test_silent_takeover_only_hides_and_mutes_its_own_launch(
     def mute(record):
         actions.append("mute")
 
-    monkeypatch.setattr(driver, "IS_WINDOWS", True)
     monkeypatch.setattr(driver.vbox, "ensure_runtime", AsyncMock())
     monkeypatch.setattr(
         driver.vbox, "vm_missing", AsyncMock(side_effect=[recover, False])
@@ -98,16 +111,27 @@ async def test_silent_takeover_only_hides_and_mutes_its_own_launch(
     monkeypatch.setattr(ld.cli, "run", run)
     monkeypatch.setattr(ld.windows, "keep_hidden", hide)
     monkeypatch.setattr(driver.LaunchAudio, "start", mute)
-    group = BackgroundTaskManager.register_group(
-        "test-ld-launch", max_running=2, max_retained=2
+    await ld.open("1", None, silent=True, block_ads=False)
+    assert actions == (["recover", "launch", "hide", "mute"] if recover else [])
+    assert await ld.group.drain(1)
+
+
+@pytest.mark.asyncio
+async def test_popup_query_timeout_does_not_block_game_launch(
+    silent_driver, monkeypatch
+):
+    """实例已通过启动和归属检查，接管弹窗超时仍应启动游戏。"""
+    ld = silent_driver
+    info = DeviceInfo("雷电", DeviceStatus.ONLINE, "emulator-5556")
+    monkeypatch.setattr(
+        ld, "_boot_with_recovery", AsyncMock(return_value=(info, False))
     )
-    ld.group = group
-    try:
-        await ld.open("1", None, silent=True, block_ads=False)
-        assert actions == (["recover", "launch", "hide", "mute"] if recover else [])
-        assert await group.drain(1)
-    finally:
-        await BackgroundTaskManager.unregister_group(group, timeout=2)
+    monkeypatch.setattr(ld.cli, "run", AsyncMock(return_value=ProcessResult("", "", 0)))
+    monkeypatch.setattr(ld.cli, "instance", AsyncMock(side_effect=TimeoutError))
+    launch = AsyncMock(return_value=AppLaunchResult(True, "launched"))
+    monkeypatch.setattr(driver, "launch_app", launch)
+    result = await ld.open("1", "com.example.game", silent=True, block_ads=False)
+    assert result.app_launch == "launched"
 
 
 @pytest.mark.asyncio
