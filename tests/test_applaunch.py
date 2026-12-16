@@ -51,14 +51,47 @@ def test_boot_timeout_reports_the_missing_adb_executable(monkeypatch):
         raise FileNotFoundError("adb executable is missing")
 
     monkeypatch.setattr(applaunch.ProcessRunner, "run_process", run_process)
-    runner = applaunch.build_adb_runner(Path("adb.exe"), "")
+    cli = applaunch.LDPlayerCli(Path("ldconsole.exe"), timeout=0)
 
     result = asyncio.run(
-        applaunch.ensure_app_running(
-            runner, "com.example.game", boot_timeout=0, launch_timeout=0
+        applaunch.launch_app(
+            cli, "0", Path("adb.exe"), "emulator-5554", "com.example.game"
         )
     )
 
     assert not result.ok
     assert result.reason == "boot-timeout"
     assert "adb executable is missing" in result.detail
+
+
+def test_launch_requires_foreground_even_when_console_accepts_command(monkeypatch):
+    """控制台命令成功后仍须确认前台，重复调用时跳过已在前台的应用。"""
+    package = "com.example.game"
+    foreground = False
+    launches = []
+
+    async def run_process(_program, *args, **_kwargs):
+        if args[0] == "runapp":
+            launches.append(args)
+            return ProcessResult("", "", 0)
+        command = args[3]
+        if command == "getprop":
+            return ProcessResult("1", "", 0)
+        if command == "pm":
+            return ProcessResult("package:/data/app/game.apk", "", 0)
+        if command == "dumpsys" and foreground:
+            return ProcessResult(f"mResumedActivity: {package}/.Main", "", 0)
+        return ProcessResult("", "", 1)
+
+    monkeypatch.setattr(applaunch.ProcessRunner, "run_process", run_process)
+    cli = applaunch.LDPlayerCli(Path("ldconsole.exe"), timeout=0)
+
+    async def launch():
+        return await applaunch.launch_app(
+            cli, "1", Path("adb.exe"), "emulator-5556", package
+        )
+
+    assert asyncio.run(launch()).reason == "launch-timeout"
+    foreground = True
+    assert asyncio.run(launch()).reason == "already-running"
+    assert launches == [("runapp", "--index", "1", "--packagename", package)]

@@ -1,3 +1,16 @@
 {
-  "plugins.ldplayer_adapter.display_name": "LDPlayer Emulator Adapter"
+  "plugins.ldplayer_adapter.display_name": "LDPlayer Emulator Adapter",
+  "plugins.ldplayer_adapter.game.config.info.name.label": "Display name",
+  "plugins.ldplayer_adapter.game.config.info.name.tip": "Identifies this LDPlayer installation in Game Management and task settings. Changing it leaves the instance names in LDPlayer’s multi-instance manager unchanged.",
+  "plugins.ldplayer_adapter.game.config.info.concurrent_execution.label": "Run multiple instances at once",
+  "plugins.ldplayer_adapter.game.config.info.concurrent_execution.tip": "Allows tasks to use different instances at the same time. If your PC struggles to run multiple emulators, turn this off for all affected configurations. Their tasks will take turns. You can still start multiple instances manually.",
+  "plugins.ldplayer_adapter.game.config.info.path.label": "LDPlayer console path",
+  "plugins.ldplayer_adapter.game.config.info.path.tip": "Select ldconsole.exe in the LDPlayer installation folder to list, start and stop instances.",
+  "plugins.ldplayer_adapter.game.config.info.max_wait_time.label": "Operation timeout",
+  "plugins.ldplayer_adapter.game.config.info.max_wait_time.unit": "s",
+  "plugins.ldplayer_adapter.game.config.info.max_wait_time.tip": "Limits how long each step can take, such as running a command or waiting for an instance to start or stop. Increase this if LDPlayer starts slowly.",
+  "plugins.ldplayer_adapter.game.config.info.stable_mode.label": "Apply stability settings",
+  "plugins.ldplayer_adapter.game.config.info.stable_mode.tip": "Disables high frame rate, vertical sync, the FPS overlay and auto-rotation when a task takes control, before manually starting an idle instance and after stopping it. Turning this off leaves the changes in place.",
+  "plugins.ldplayer_adapter.game.config.info.config_guard.label": "Restore instance settings",
+  "plugins.ldplayer_adapter.game.config.info.config_guard.tip": "Restores saved resolution, DPI, CPU, memory and frame rate when a task takes control, before manually starting an idle instance and after stopping it. Unsaved fields stay unchanged."
 }

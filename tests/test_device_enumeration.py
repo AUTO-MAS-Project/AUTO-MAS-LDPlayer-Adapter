@@ -1,11 +1,12 @@
-"""只有雷电确认删除或返回完整列表时，才同步设备记录。"""
+"""雷电设备枚举、身份保持与 ADB 地址归属。"""
 
 import pytest
 import pytest_asyncio
 from auto_mas_core import TRIGGER_TICKET
+from auto_mas_core.devices import DeviceStatus
 from auto_mas_core.utils import ProcessResult, ProcessRunner
 
-from ldplayer_adapter import backend
+from ldplayer_adapter import cli
 from ldplayer_adapter.config import LDPlayerGame
 from ldplayer_adapter.control import Control
 
@@ -76,7 +77,7 @@ async def test_remove_waits_for_vendor_to_confirm_selected_instance_is_gone(
     game, control, console = adapter
     kept = game.devices["0"].uid
     selected = game.devices["1"].uid
-    monkeypatch.setattr(backend, "_INSTANCE_MUTATION_DELAY_SECONDS", 0)
+    monkeypatch.setattr(cli, "_INSTANCE_MUTATION_DELAY_SECONDS", 0)
 
     with pytest.raises(RuntimeError, match="仍然在列表中"):
         await control.delete_instance(selected, ticket=TRIGGER_TICKET)
@@ -88,3 +89,49 @@ async def test_remove_waits_for_vendor_to_confirm_selected_instance_is_gone(
 
     assert set(console.rows) == {0}
     assert set(game.devices.keys()) == {kept}
+
+
+@pytest.mark.asyncio
+async def test_refresh_keeps_identity_in_numeric_index_order(adapter):
+    game, control, console = adapter
+    kept = game.devices["1"].uid
+    console.rows = {10: "十", 2: "二", 1: "一"}
+    await control.refresh()
+
+    assert [d.info.index for d in game.devices.values()] == ["1", "2", "10"]
+    assert game.devices["1"].uid == kept
+
+
+@pytest.mark.asyncio
+async def test_online_instance_never_claims_another_emulators_adb(
+    tmp_path, monkeypatch
+):
+    """MuMu 占用雷电 0 号的回环端口时保留在线状态，但不返回指向 MuMu 的地址。"""
+    executable = tmp_path / "ldconsole.exe"
+    executable.touch()
+    (tmp_path / "adb.exe").touch()
+
+    async def run(_program, command, *args, **kwargs):
+        if command == "list2":
+            return ProcessResult("0,雷电,0,0,1,10,11,1280,720,240", "", 0)
+        if command == "devices":
+            return ProcessResult("emulator-5554\tdevice", "", 0)
+        if command == "-s" and args == (
+            "emulator-5554",
+            "shell",
+            "pm",
+            "path",
+            "com.mumu.store",
+        ):
+            return ProcessResult("package:/data/app/store.apk", "", 0)
+        pytest.fail(f"意外的命令 {command} {args}")
+
+    monkeypatch.setattr(ProcessRunner, "run_process", run)
+    game = LDPlayerGame.build(info={"path": str(executable)})
+    await game.activate()
+    control = Control(config=game)
+    await control.refresh()
+    device = game.devices["0"]
+    assert device.info.status == DeviceStatus.ONLINE
+    assert not device.info.adb_address
+    assert not (await control.device_info(device.uid)).adb_address

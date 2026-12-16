@@ -1,3 +1,16 @@
 {
-  "plugins.ldplayer_adapter.display_name": "LDPlayer-emulatoradapter"
+  "plugins.ldplayer_adapter.display_name": "LDPlayer-emulatoradapter",
+  "plugins.ldplayer_adapter.game.config.info.name.label": "Visningsnamn",
+  "plugins.ldplayer_adapter.game.config.info.name.tip": "Namnet identifierar den här LDPlayer-installationen i spelhanteringen och i uppgiftsinställningarna. Instansernas namn i LDPlayer ändras inte.",
+  "plugins.ldplayer_adapter.game.config.info.concurrent_execution.label": "Kör flera instanser samtidigt",
+  "plugins.ldplayer_adapter.game.config.info.concurrent_execution.tip": "Låter uppgifter använda olika instanser samtidigt. Om datorn inte klarar flera emulatorer samtidigt kan du stänga av detta för alla berörda konfigurationer. Då körs uppgifterna i tur och ordning. Du kan fortfarande starta flera instanser manuellt.",
+  "plugins.ldplayer_adapter.game.config.info.path.label": "Sökväg till LDPlayers konsol",
+  "plugins.ldplayer_adapter.game.config.info.path.tip": "Välj ldconsole.exe i installationsmappen för LDPlayer för att lista, starta och stänga instanser.",
+  "plugins.ldplayer_adapter.game.config.info.max_wait_time.label": "Tidsgräns per steg",
+  "plugins.ldplayer_adapter.game.config.info.max_wait_time.unit": "s",
+  "plugins.ldplayer_adapter.game.config.info.max_wait_time.tip": "Anger hur lång tid varje steg får ta, till exempel att köra ett kommando eller vänta på att en instans startar eller stängs av. Höj värdet om LDPlayer startar långsamt.",
+  "plugins.ldplayer_adapter.game.config.info.stable_mode.label": "Tillämpa stabilitetsinställningar",
+  "plugins.ldplayer_adapter.game.config.info.stable_mode.tip": "Stänger av hög bildfrekvens, vertikal synkronisering, FPS-visning och automatisk rotation vid uppgiftsstart, före manuell start av en ledig instans och efter avstängning. Ändringarna kvarstår när du stänger av alternativet.",
+  "plugins.ldplayer_adapter.game.config.info.config_guard.label": "Återställ instansinställningar",
+  "plugins.ldplayer_adapter.game.config.info.config_guard.tip": "Återställer sparade värden för upplösning, DPI, CPU, minne och bildfrekvens vid uppgiftsstart, före manuell start av en ledig instans och efter avstängning. Andra värden ändras inte."
 }

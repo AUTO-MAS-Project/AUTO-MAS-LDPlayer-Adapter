@@ -1,185 +1,207 @@
-"""实例音频生命周期与宿主窗口操作。"""
+"""雷电静默启动、音频还原和主窗口所属弹窗管理。"""
 
 import asyncio
 import time
-from collections.abc import Awaitable, Callable
-from contextlib import suppress
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Set
 
+from auto_mas_core import BackgroundTaskGroup, BackgroundTaskHandle
 from auto_mas_core.utils import IS_WINDOWS, get_logger
 from auto_mas_core.utils import window as platform_window
 
-logger = get_logger("模拟器运行")
+from .cli import LDPlayerCli
+
+logger = get_logger("雷电窗口")
+_EARLY_HIDE_INTERVAL = 0.1
+_OWNED_POPUP_INTERVAL = 0.5
 
 
 @dataclass
-class AudioMuteRecord:
-    """一次启动的模拟器音频静音记录。
+class LaunchAudio:
+    """仅跟随本次启动的进程，记录已静音的会话以便关闭或卸载时还原。"""
 
-    ``states`` 只含已找到音频会话的 pid（记录到它们静音前的状态）；音频会话是
-    进程首次发声时才建立的，尚未出现的 pid 由 ``task`` 指向的后台任务继续等待。
-    """
+    group: BackgroundTaskGroup
+    pending: set[int]
+    states: dict[int, bool] = field(default_factory=dict)
+    task: BackgroundTaskHandle[None] | None = None
+    timer: asyncio.TimerHandle | None = None
+    deadline: float = field(default_factory=lambda: time.monotonic() + 600)
 
-    pids: Set[int]
-    states: Dict[int, bool] = field(default_factory=dict)
-    task: Optional[asyncio.Task] = None
-    timeout: float = 600.0
-    poll_interval: float = 5.0
-
-    def pending(self) -> Set[int]:
-        return self.pids - self.states.keys()
-
-
-async def _watch_and_mute(record: AudioMuteRecord) -> None:
-    """轮询等待目标进程的音频会话出现，出现即静音并记录先前状态。
-
-    游戏引擎往往在启动完成后数分钟才首次发声，音频会话届时才建立；按
-    ``poll_interval`` 重试到 ``timeout`` 为止，超时放弃（说明那条进程没在出声）。
-    被取消时先让进行中的一轮把结果落进记录再退出，保证这一轮刚静音上的会话不漏还原。
-    """
-    try:
-        from auto_mas_core.host.utils import audio
-    except ImportError:
-        logger.warning("音频静音组件不可用（缺少 pycaw），跳过静音")
-        return
-
-    deadline = time.monotonic() + record.timeout
-    while time.monotonic() < deadline:
-        mute_task = asyncio.create_task(audio.mute_once(record.pending()))
-        try:
-            states = await asyncio.shield(mute_task)
-        except asyncio.CancelledError:
-            # 取消落在枚举进行中：线程无法中断，等这一轮跑完并把结果落进记录再传播，
-            # 否则它刚静音上的会话会因结果被丢弃而漏还原
-            with suppress(Exception):
-                record.states.update(await mute_task)
-            raise
-        if states:
-            record.states.update(states)
-            logger.info(f"已静音音频会话: {sorted(states)}")
-            if not record.pending():
-                return
-        await asyncio.sleep(record.poll_interval)
-    logger.warning(f"等待音频会话超时，未能静音: {sorted(record.pending())}")
-
-
-async def apply_launch_audio_mute(
-    states_store: Dict[str, AudioMuteRecord],
-    idx: str,
-    resolve_pids: Callable[[], Awaitable[List[int]]],
-    *,
-    silence_enabled: Callable[[], bool],
-) -> None:
-    """静默模式下静音全新启动实例的声音，把记录存入 ``states_store``。
-
-    只对实例由本次 ``open()`` 全新拉起的情况调用——已在线早退的实例可能是用户手动
-    开着的，不能动。PID 查询完成后，音频会话由后台任务跟随（见
-    :class:`AudioMuteRecord`），启动流程不等待会话建立。PID 查询只在开启静默时
-    执行，查询与静音准备的任何失败只记日志，不影响启动。
-    """
-    if not IS_WINDOWS:
-        return
-    try:
-        if not silence_enabled():
+    def start(self) -> None:
+        # 等待首次发声期间不占用插件后台名额，也不阻塞宿主重载预检。
+        if self.group.closing:
             return
-        pids = await resolve_pids()
-        if not pids:
+        if time.monotonic() >= self.deadline:
+            logger.warning(f"等待模拟器音频会话超时：{sorted(self.pending)}")
             return
-        old = states_store.get(idx)
-        if old is not None and old.task is not None and not old.task.done():
-            old.task.cancel()
-        record = AudioMuteRecord(pids=set(pids))
-        record.task = asyncio.create_task(_watch_and_mute(record))
-        states_store[idx] = record
-        logger.debug(f"开始跟随静音模拟器 {idx} 的音频进程: {sorted(record.pids)}")
-    except Exception:  # noqa: BLE001 - 音频辅助步骤失败不应阻断模拟器启动
-        logger.opt(exception=True).warning(f"模拟器 {idx} 音频静音失败，将继续运行")
+        self.task = self.group.spawn(self._mute, retain_result=False)
+        if self.task is None:
+            self.timer = asyncio.get_running_loop().call_later(5, self.start)
 
-
-async def restore_audio_before_close(
-    states_store: Dict[str, AudioMuteRecord], idx: str
-) -> None:
-    """关闭实例前还原 ``apply_launch_audio_mute`` 的静音状态并停掉跟随任务。
-
-    实例已被外部关掉时音频会话随之销毁，等价跳过；极端时序下飞行中的一轮静音可能
-    落在还原之后，此时实例已在关闭流程里，会话随进程销毁。失败只记日志，不阻断
-    关闭流程。
-    """
-    if not IS_WINDOWS:
-        return
-    record = states_store.pop(idx, None)
-    if record is None:
-        return
-    if record.task is not None and not record.task.done():
-        record.task.cancel()
+    async def _mute(self) -> None:
         try:
-            await record.task
-        except asyncio.CancelledError:
-            pass
-        except Exception:  # noqa: BLE001 - 跟随任务的意外异常不应阻断关闭流程
-            logger.opt(exception=True).warning("音频静音跟随任务异常退出")
-    if not record.states:
-        return
-    try:
-        from auto_mas_core.host.utils import audio
-    except ImportError:
-        logger.warning("音频静音组件不可用（缺少 pycaw），跳过还原")
-        return
-    restored = await audio.restore_processes(record.states)
-    if restored:
-        logger.info(f"已还原模拟器 {idx} 的音频静音状态: {sorted(restored)}")
-    else:
-        logger.debug(f"模拟器 {idx} 的音频进程已退出，无需还原静音状态")
+            from auto_mas_core.host.utils import audio
+        except ImportError:
+            logger.warning("音频静音组件不可用，跳过静音")
+            return
+
+        # 音频枚举在线程里执行。即使宿主取消本次检查，也要收回已经修改的原值。
+        async with asyncio.TaskGroup() as group:
+            sample = group.create_task(audio.mute_once(self.pending))
+            try:
+                self.states.update(await asyncio.shield(sample))
+            except asyncio.CancelledError:
+                self.states.update(await sample)
+                raise
+        self.pending.difference_update(self.states)
+        if self.pending:
+            self.timer = asyncio.get_running_loop().call_later(5, self.start)
+
+    async def restore(self) -> None:
+        if self.task is not None:
+            await self.task.wait_done()
+        if self.timer is not None:
+            self.timer.cancel()
+        if self.states:
+            from auto_mas_core.host.utils import audio
+
+            await audio.restore_processes(self.states)
 
 
-_WINDOW_RESOLVE_TIMEOUT = 1.0
-"""解析实例主窗口句柄的上限（秒）：实例刚启动时窗口可能还没建出来"""
+class Windows:
+    """只跟踪本安装隐藏过的弹窗，显示主窗口或卸载插件时还原。"""
 
-_WINDOW_POLL_INTERVAL = 0.5
-"""窗口句柄重读与可见性轮询的间隔（秒）"""
+    def __init__(self, cli: LDPlayerCli):
+        self.cli = cli
+        self._popup_guards: dict[int, asyncio.TimerHandle] = {}
+        self._hidden_popups: dict[int, set[int]] = {}
 
+    def stop(self) -> None:
+        for owner in tuple(self._popup_guards):
+            self.show_popups(owner)
+        for owner in tuple(self._hidden_popups):
+            self.show_popups(owner)
 
-async def resolve_main_window(
-    idx: str, resolve: Callable[[], Awaitable[int | None]]
-) -> int:
-    """在 :data:`_WINDOW_RESOLVE_TIMEOUT` 内反复取该实例的主窗口句柄，取不到报错。
+    def show_popups(self, owner: int) -> None:
+        timer = self._popup_guards.pop(owner, None)
+        if timer:
+            timer.cancel()
+        try:
+            self._restore_owned_popups(owner)
+        except Exception as error:  # noqa: BLE001 - 单个已关闭的弹窗不影响其余实例
+            logger.warning(f"还原雷电弹窗失败: {error}")
 
-    ``resolve`` 每次给出一个候选句柄（拿不到返回 None），窗口可能等实例起来才
-    建出来，所以按 :data:`_WINDOW_POLL_INTERVAL` 重试到超时为止；解析不到就明确
-    报错，不空转到 ``MaxWaitTime``（#948：把 PID 当句柄传的判据恒为假，只会白等到超时）。
-    """
-
-    deadline = time.monotonic() + _WINDOW_RESOLVE_TIMEOUT
-    while True:
-        hwnd = await resolve()
-        if hwnd:
-            return hwnd
-        if time.monotonic() >= deadline:
-            raise RuntimeError(f"未找到设备{idx}的主窗口，无法切换窗口可见性")
-        await asyncio.sleep(_WINDOW_POLL_INTERVAL)
-
-
-async def apply_window_visibility(
-    hwnd: int, idx: str, is_visible: bool, max_wait: float
-) -> None:
-    """按 ``max_wait`` 轮询切换 ``hwnd`` 的可见性，超时抛 ``RuntimeError``。
-
-    老板键不带实例信息，多开时会把别的实例一起翻过去，所以直接对该实例自己的窗口
-    句柄调 ``ShowWindow``；单次切换失败只记日志，接着重试。
-    """
-
-    deadline = time.monotonic() + max_wait
-    while time.monotonic() < deadline:
-        if platform_window.is_visible(hwnd) == is_visible:
+    def guard_popups(self, idx: str, owner: int) -> None:
+        if owner <= 0 or owner in self._popup_guards:
+            return
+        if not platform_window.is_window(owner):
+            self._hidden_popups.pop(owner, None)
+            return
+        if platform_window.is_visible(owner):
+            self.show_popups(owner)
             return
         try:
-            if is_visible:
-                platform_window.show_window(hwnd)
-            else:
-                platform_window.hide_window(hwnd)
-        except Exception as e:
-            logger.error(f"切换设备{idx}窗口可见性失败: {e}")
-        await asyncio.sleep(_WINDOW_POLL_INTERVAL)
+            self._hide_owned_popups(idx, owner)
+        except Exception as error:  # noqa: BLE001 - 单次枚举失败下轮再试
+            logger.debug(f"隐藏雷电弹窗失败: {error}")
+        # 枚举只读窗口句柄，不让长时间隐藏的实例持续占用插件后台名额。
+        self._popup_guards[owner] = asyncio.get_running_loop().call_later(
+            _OWNED_POPUP_INTERVAL, self._poll, idx, owner
+        )
 
-    raise RuntimeError(f"{'显示' if is_visible else '隐藏'}设备{idx}窗口超时")
+    def _poll(self, idx: str, owner: int) -> None:
+        self._popup_guards.pop(owner, None)
+        self.guard_popups(idx, owner)
+
+    async def keep_hidden(self, idx: str) -> None:
+        """冷启动期间主窗口会反复显示，直到启动流程结束。"""
+        hwnd = 0
+        hidden = warned = False
+        while True:
+            if hwnd <= 0 or not platform_window.is_window(hwnd):
+                try:
+                    hwnd = (await self.cli.instance(idx)).top_hwnd
+                except Exception:  # noqa: BLE001 - 读不到就下一轮再读, 不影响启动
+                    hwnd = 0
+            if hwnd > 0 and platform_window.is_visible(hwnd):
+                try:
+                    platform_window.hide_window(hwnd)
+                except Exception as e:  # noqa: BLE001 - 同上
+                    if not warned:
+                        logger.warning(f"静默模式隐藏雷电实例 {idx} 窗口失败: {e}")
+                        warned = True
+                else:
+                    if not hidden:
+                        logger.info(f"静默模式: 雷电实例 {idx} 的窗口已在启动途中隐藏")
+                        hidden = True
+            if hwnd > 0 and not platform_window.is_visible(hwnd):
+                self.guard_popups(idx, hwnd)
+            await asyncio.sleep(_EARLY_HIDE_INTERVAL)
+
+    def _hide_owned_popups(self, idx: str, owner: int) -> None:
+        """藏起 ``owner`` 名下正显示着的弹窗，记下来等主窗口显示时还原。
+
+        异步隐藏要等 dnplayer 处理完消息才生效，它卡着的时候下一轮还会看到同一个窗口，
+        所以日志只在第一次藏它时记。
+        """
+        hidden = self._hidden_popups.setdefault(owner, set())
+        for hwnd in platform_window.visible_owned_windows(owner):
+            platform_window.set_window_visible_async(hwnd, visible=False)
+            if hwnd in hidden:
+                continue
+            hidden.add(hwnd)
+            logger.info(
+                f"静默模式: 已隐藏雷电实例 {idx} 主窗口名下的弹窗 "
+                f"hwnd={hwnd} 类名={platform_window.get_window_class(hwnd)!r} "
+                f"标题={platform_window.get_window_text(hwnd)!r}"
+            )
+
+    def _restore_owned_popups(self, owner: int) -> None:
+        """把巡检藏起来、至今还在 ``owner`` 名下的弹窗重新显示出来。
+
+        不还原的话，被藏的若是模态对话框，主窗口显示出来后一直是禁用的，看着像卡死。
+        """
+        for hwnd in self._hidden_popups.pop(owner, set()):
+            try:
+                if platform_window.get_window_owner(hwnd) != owner:
+                    continue
+            except platform_window.WindowError:  # 已销毁
+                continue
+            platform_window.set_window_visible_async(hwnd, visible=True)
+            logger.info(f"已还原雷电主窗口 {owner} 名下的弹窗 hwnd={hwnd}")
+
+    async def set_visible(self, idx: str, visible: bool) -> None:
+        if not IS_WINDOWS:
+            raise RuntimeError("切换模拟器窗口可见性仅支持 Windows 平台")
+        deadline = time.monotonic() + self.cli.timeout
+        while time.monotonic() < deadline:
+            hwnd = (await self.cli.instance(idx)).top_hwnd
+            if hwnd > 0 and platform_window.is_window(hwnd):
+                if platform_window.is_visible(hwnd) == visible:
+                    if visible:
+                        self.show_popups(hwnd)
+                    else:
+                        self.guard_popups(idx, hwnd)
+                    return
+                try:
+                    if visible:
+                        platform_window.show_window(hwnd)
+                    else:
+                        platform_window.hide_window(hwnd)
+                except Exception as error:  # noqa: BLE001 - 窗口切换期间允许重试
+                    logger.warning(f"切换雷电实例 {idx} 窗口失败: {error}")
+            await asyncio.sleep(0.5)
+        raise RuntimeError(f"切换雷电实例 {idx} 窗口可见性超时")
+
+    async def resize(self, idx: str, *, minimized: bool) -> None:
+        import win32con
+        import win32gui
+
+        hwnd = (await self.cli.instance(idx)).top_hwnd
+        if hwnd <= 0 or not platform_window.is_window(hwnd):
+            raise RuntimeError("雷电主窗口不可用")
+        win32gui.ShowWindow(
+            hwnd, win32con.SW_MINIMIZE if minimized else win32con.SW_MAXIMIZE
+        )
+        expected = win32con.SW_SHOWMINIMIZED if minimized else win32con.SW_SHOWMAXIMIZED
+        if win32gui.GetWindowPlacement(hwnd)[1] != expected:
+            raise RuntimeError("模拟器窗口操作失败")

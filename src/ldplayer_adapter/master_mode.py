@@ -18,27 +18,14 @@
 
 #   Contact: DLmaster_361@163.com
 
-"""雷电 模拟器去广告设置。"""
+"""雷电模拟器去广告设置。"""
 
 import os
-from collections.abc import Callable
 from pathlib import Path
 
 from auto_mas_core.utils import get_logger
 
-logger = get_logger("Emulator2 大雷主人模式")
-
-
-def is_master_mode_enabled(block_ads_enabled: Callable[[], bool]) -> bool:
-    """从宿主策略读取「大雷主人模式」状态，读取失败按关闭处理。"""
-    try:
-        return bool(block_ads_enabled())
-    except Exception as e:  # noqa: BLE001 - 配置层的问题不该拖垮启动
-        logger.warning(f"读取「大雷主人模式」配置失败，按关闭处理: {e}")
-        return False
-
-
-# ---- 雷电 ----------------------------------------------------------------
+logger = get_logger("雷电广告屏蔽")
 
 
 def ldplayer_clean_mode_args(enabled: bool) -> tuple[str, ...]:
@@ -235,11 +222,8 @@ def apply_ldplayer_partner(install_dir: Path, enabled: bool) -> bool:
                     os.replace(off, exe)
                 changed = True
         except OSError as e:
-            logger.warning(f"处理「大雷主人模式」弹窗程序失败 {exe}: {e}")
+            logger.warning(f"处理雷电弹窗程序失败 {exe}: {e}")
     return changed
-
-
-# ---- MuMu：安卓端 ----------------------------------------------------------
 
 
 def apply_host_mode(manager_exe: Path, enabled: bool) -> bool:
