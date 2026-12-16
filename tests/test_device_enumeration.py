@@ -1,12 +1,16 @@
-"""雷电设备枚举、身份保持与 ADB 地址归属。"""
+"""雷电设备枚举、身份保持、静默启动与 ADB 地址归属。"""
+
+import asyncio
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
 from auto_mas_core import TRIGGER_TICKET
 from auto_mas_core.devices import DeviceStatus
+from auto_mas_core.services import BackgroundTaskManager
 from auto_mas_core.utils import ProcessResult, ProcessRunner
 
-from ldplayer_adapter import cli
+from ldplayer_adapter import cli, driver
 from ldplayer_adapter.config import LDPlayerGame
 from ldplayer_adapter.control import Control
 
@@ -46,6 +50,64 @@ async def adapter(tmp_path, monkeypatch):
     control = Control(config=game)
     await control.refresh()
     return game, control, console
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recover", [False, True], ids=["manual-start", "recovery"])
+async def test_silent_takeover_only_hides_and_mutes_its_own_launch(
+    adapter, monkeypatch, recover
+):
+    """手动启动只等上线；若确认虚拟机故障，自愈重新启动才进入静默。"""
+    _, control, _ = adapter
+    ld = control.driver
+    state = 2
+    actions = []
+
+    async def run(command, *args):
+        nonlocal state
+        if command == "list2":
+            await asyncio.sleep(0)
+            row = f"1,雷电,0,0,{state},10,11,1280,720,240"
+            if state == 2:
+                state = 1
+            return ProcessResult(row, "", 0)
+        if command == "launch":
+            assert state == 0
+            actions.append("launch")
+            state = 1
+        return ProcessResult("", "", 0)
+
+    async def repair(*args):
+        nonlocal state
+        actions.append("recover")
+        state = 0
+
+    async def hide(index):
+        actions.append("hide")
+        await asyncio.Event().wait()
+
+    def mute(record):
+        actions.append("mute")
+
+    monkeypatch.setattr(driver, "IS_WINDOWS", True)
+    monkeypatch.setattr(driver.vbox, "ensure_runtime", AsyncMock())
+    monkeypatch.setattr(
+        driver.vbox, "vm_missing", AsyncMock(side_effect=[recover, False])
+    )
+    monkeypatch.setattr(driver.vbox, "recover", repair)
+    monkeypatch.setattr(ld.cli, "run", run)
+    monkeypatch.setattr(ld.windows, "keep_hidden", hide)
+    monkeypatch.setattr(driver.LaunchAudio, "start", mute)
+    group = BackgroundTaskManager.register_group(
+        "test-ld-launch", max_running=2, max_retained=2
+    )
+    ld.group = group
+    try:
+        await ld.open("1", None, silent=True, block_ads=False)
+        assert actions == (["recover", "launch", "hide", "mute"] if recover else [])
+        assert await group.drain(1)
+    finally:
+        await BackgroundTaskManager.unregister_group(group, timeout=2)
 
 
 @pytest.mark.asyncio
